@@ -734,22 +734,6 @@ public class SpearCombatAssist extends Module {
         .build()
     );
 
-    private final Setting<Keybind> overdriveKey = sgFlightHud.add(new KeybindSetting.Builder()
-        .name("overdrive-key")
-        .description("Press V while gliding to toggle OVERDRIVE / 暴走模式 (high-burst speed curve + rapid Spear combo reset + Crimson HUD).")
-        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_V))
-        .build()
-    );
-
-    private final Setting<Double> overdriveMaxSpeed = sgFlightHud.add(new DoubleSetting.Builder()
-        .name("overdrive-max-speed")
-        .description("Overdrive mode peak speed in blocks/tick (3.1 = 62 m/s; auto-resets on lagback).")
-        .defaultValue(3.10)
-        .range(2.0, 6.0)
-        .sliderRange(2.5, 4.5)
-        .build()
-    );
-
     private final Setting<Boolean> showAttitudeBall = sgFlightHud.add(new BoolSetting.Builder()
         .name("show-attitude-ball")
         .description("Displays a real aircraft Attitude Indicator (ADI / 斜度姿态仪) in the bottom-left corner showing live pitch, artificial horizon, and simulated turn bank/roll angle.")
@@ -842,12 +826,6 @@ public class SpearCombatAssist extends Module {
     private boolean spearResetDoneForPass = false;
     private long lastSpearContactMs = 0L;
     private int lastSpearContactId = -1;
-    private boolean overdriveActive = false;
-    private boolean overdriveKeyWasDown = false;
-    private long overdriveStartMs = 0L;
-    private int targetFrozenTicks = 0;
-    private long targetDesyncDetectedMs = 0L;
-    private long targetJustFlushedMs = 0L;
     private int passBreakTicks = 0;
     private int closeOrbitTicks = 0;
     private int totemFinishTicks = 0;
@@ -1058,12 +1036,6 @@ public class SpearCombatAssist extends Module {
         lastHitMarkerDmg = 0.0f;
         lastSpearContactMs = 0L;
         lastSpearContactId = -1;
-        overdriveActive = false;
-        overdriveKeyWasDown = false;
-        overdriveStartMs = 0L;
-        targetFrozenTicks = 0;
-        targetDesyncDetectedMs = 0L;
-        targetJustFlushedMs = 0L;
         wingtipLeftTrail.clear();
         wingtipRightTrail.clear();
         centerJetTrail.clear();
@@ -1171,11 +1143,6 @@ public class SpearCombatAssist extends Module {
             voidDrivingClimb = false;
         }
         releaseFighterHeightKeys();
-        if (overdriveActive) {
-            overdriveActive = false;
-            restoreBetterElytraSpeed();
-        }
-        overdriveStartMs = 0L;
         weaponsHotBootStartMs = 0L;
         weaponsCoolStartMs = 0L;
     }
@@ -1221,19 +1188,15 @@ public class SpearCombatAssist extends Module {
         } catch (Throwable ignored) {}
     }
 
-    /** Safely syncs Fighter-Jet Afterburner (or Overdrive burst profile) into built-in AirCombatElytraFly AND WaveXin BetterElytraFly. */
+    /** Safely syncs Fighter-Jet Afterburner directly into built-in AirCombatElytraFly AND WaveXin BetterElytraFly. */
     @SuppressWarnings("unchecked")
     private void syncBetterElytraAfterburner() {
-        if (!fighterAfterburner.get() && !overdriveActive) return;
-        double targetBase = overdriveActive ? 2.35 : 1.5;
-        double targetMax = overdriveActive ? Math.max(overdriveMaxSpeed.get(), afterburnerMaxSpeed.get()) : afterburnerMaxSpeed.get();
-        double targetAccel = overdriveActive ? Math.max(2.2, afterburnerAccel.get()) : afterburnerAccel.get();
+        if (!fighterAfterburner.get()) return;
         AirCombatElytraFly af = Modules.get().get(AirCombatElytraFly.class);
         if (af != null) {
-            if (overdriveActive) af.speed.set(targetBase);
             af.speedAcceleration.set(true);
-            af.maxSpeed.set(targetMax);
-            af.speedIncreasePerSecond.set(targetAccel);
+            af.maxSpeed.set(afterburnerMaxSpeed.get());
+            af.speedIncreasePerSecond.set(afterburnerAccel.get());
             af.disableAccelerationWhileAscending.set(false);
             af.resetAfterLagback.set(true);
             afterburnerSynced = true;
@@ -1242,10 +1205,9 @@ public class SpearCombatAssist extends Module {
             Module bef = Modules.get().get("better-elytra-fly");
             if (bef == null) return;
             Class<?> cls = bef.getClass();
-            if (overdriveActive) ((Setting<Double>) cls.getField("speed").get(bef)).set(targetBase);
             ((Setting<Boolean>) cls.getField("speedAcceleration").get(bef)).set(true);
-            ((Setting<Double>) cls.getField("maxSpeed").get(bef)).set(targetMax);
-            ((Setting<Double>) cls.getField("speedIncreasePerSecond").get(bef)).set(targetAccel);
+            ((Setting<Double>) cls.getField("maxSpeed").get(bef)).set(afterburnerMaxSpeed.get());
+            ((Setting<Double>) cls.getField("speedIncreasePerSecond").get(bef)).set(afterburnerAccel.get());
             ((Setting<Boolean>) cls.getField("disableAccelerationWhileAscending").get(bef)).set(false);
             ((Setting<Boolean>) cls.getField("resetAfterLagback").get(bef)).set(true);
             afterburnerSynced = true;
@@ -1630,12 +1592,6 @@ public class SpearCombatAssist extends Module {
         lastHitMarkerDmg = 0.0f;
         lastSpearContactMs = 0L;
         lastSpearContactId = -1;
-        overdriveActive = false;
-        overdriveKeyWasDown = false;
-        overdriveStartMs = 0L;
-        targetFrozenTicks = 0;
-        targetDesyncDetectedMs = 0L;
-        targetJustFlushedMs = 0L;
         wingtipLeftTrail.clear();
         wingtipRightTrail.clear();
         centerJetTrail.clear();
@@ -1757,40 +1713,6 @@ public class SpearCombatAssist extends Module {
             }
         } else {
             obstacleToggleWasDown = false;
-        }
-
-        // Dedicated hotkey (default V) to toggle OVERDRIVE / 暴走模式 — FLIGHT ONLY!
-        if (mc.currentScreen == null && mc.player.isGliding() && overdriveKey.get().isSet()) {
-            boolean odDown = overdriveKey.get().isPressed();
-            if (odDown && !overdriveKeyWasDown) {
-                overdriveKeyWasDown = true;
-                overdriveActive = !overdriveActive;
-                if (overdriveActive) {
-                    if (!autoLockThrust.get()) autoLockThrust.set(true);
-                    lockPaused = false;
-                    overdriveStartMs = System.currentTimeMillis();
-                    weaponsCoolStartMs = 0L;
-                    syncBetterElytraAfterburner();
-                    String odKeyLbl = overdriveKey.get().toString();
-                    pushHudNotice("⚡ OVERDRIVE 暴走模式启动 · 极限加速 + 极速连招 [" + odKeyLbl + "关闭]");
-                    if (radarLockSound.get()) {
-                        float vol = Math.min(1.0f, radarSoundVolume.get().floatValue() * 1.15f);
-                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BASS.value(), 0.72f, vol));
-                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_CHIME.value(), 1.85f, vol));
-                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BIT.value(), 1.95f, vol * 0.85f));
-                    }
-                } else {
-                    restoreBetterElytraSpeed();
-                    pushHudNotice("暴走模式已关闭 · 恢复常规飞行");
-                    if (radarLockSound.get()) {
-                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_CHIME.value(), 1.05f, radarSoundVolume.get().floatValue() * 0.75f));
-                    }
-                }
-            } else if (!odDown) {
-                overdriveKeyWasDown = false;
-            }
-        } else {
-            overdriveKeyWasDown = false;
         }
 
         // Dedicated hotkey (default N) to toggle 3D Air Escape Ghost Silhouettes ON/OFF — FLIGHT ONLY!
@@ -2207,19 +2129,18 @@ public class SpearCombatAssist extends Module {
                 double closingBps = (currentTarget != null && currentTarget.isAlive()) ? Math.max(8.0, getRelativeClosingSpeedBps(currentTarget)) : 20.0;
                 double ttiTicks = MathHelper.clamp((distToLock - 3.0) / (closingBps / 20.0), 0.0, 30.0);
 
-                // Case A: Just finished a pass & separated past reset threshold (4.8m in Overdrive for rapid combos, 6.0m normal)
-                double passResetDist = overdriveActive ? 4.8 : 6.0;
-                boolean postPassReset = passBreakTicks > 0 && !spearResetDoneForPass && distToLock >= passResetDist && used >= delay;
-                // Case B: Damage window already expired (would only deal knockback particles & 0 damage!) -> reset whenever safely > 4.5m away!
-                boolean expiredReset = used >= expireTick - 2 && distToLock > (overdriveActive ? 4.4 : 5.0);
+                // Case A: Just finished a pass & separated past 6.0m -> force clean reset so return pass has a 100% fresh window!
+                boolean postPassReset = passBreakTicks > 0 && !spearResetDoneForPass && distToLock >= 6.0 && used >= delay;
+                // Case B: Damage window already expired (would only deal knockback particles & 0 damage!) -> reset whenever safely > 5.0m away!
+                boolean expiredReset = used >= expireTick - 2 && distToLock > 5.0;
                 // Case C: Window will expire before TTI reaches target -> pre-refresh while still > 6.5m away so delayTicks completes before impact!
-                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > (overdriveActive ? 5.8 : 6.5);
+                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > 6.5;
 
                 if (postPassReset || expiredReset || predictiveReset) {
                     mc.interactionManager.stopUsingItem(mc.player);
                     pendingSpearRejoust = true;
                     if (postPassReset) spearResetDoneForPass = true;
-                    pushHudNotice(expiredReset ? "举矛窗口过期 · 已自动重置出伤窗" : (overdriveActive ? "⚡ 暴走极速重置出伤窗" : "智能刷新举矛出伤窗口"));
+                    pushHudNotice(expiredReset ? "举矛窗口过期 · 已自动重置出伤窗" : "智能刷新举矛出伤窗口");
                 }
 
                 // Track server 10-tick (0.5s) piercing contact cooldown whenever grazing target with active spear
@@ -2232,22 +2153,19 @@ public class SpearCombatAssist extends Module {
                     }
                 }
 
-                // Terminal Attack Vector Alignment: gently converge flight yaw onto predicted intercept point
-                // Overdrive widens capture zone (3.2m..16.5m) & boosts yaw convergence (16°/tick) for rapid back-to-back combos!
-                double minAlignD = overdriveActive ? 3.2 : 3.8;
-                double maxAlignD = overdriveActive ? 16.5 : 13.0;
-                float maxYawStep = overdriveActive ? 16.0f : 11.0f;
+                // Terminal Attack Vector Alignment (3.8m..13.0m): gently converge flight yaw onto predicted intercept point
+                // to eliminate lateral slip so dot(lookVec, myVel) converts ~100% of airspeed into Spear kinetic damage!
                 if (mc.player.isGliding() && autoLockThrust.get() && passBreakTicks == 0 && !voidPullUpActive && !obstacleEvading
                     && currentTarget != null && currentTarget.isAlive()
-                    && distToLock >= minAlignD && distToLock <= maxAlignD
+                    && distToLock >= 3.8 && distToLock <= 13.0
                     && !Input.isPressed(mc.options.leftKey) && !Input.isPressed(mc.options.rightKey)) {
                     Vec3d eye = mc.player.getEyePos();
                     double tLead = MathHelper.clamp(distToLock / Math.max(12.0, smoothedSpeedBps) * 20.0, 1.0, 6.0);
                     Vec3d aimPt = currentTarget.getBoundingBox().getCenter().add(predictTargetOffset(currentTarget, tLead));
                     float desiredYaw = (float) (Math.toDegrees(Math.atan2(aimPt.z - eye.z, aimPt.x - eye.x)) - 90.0);
                     float yawErr = MathHelper.wrapDegrees(desiredYaw - mc.player.getYaw());
-                    if (Math.abs(yawErr) > 1.2f && Math.abs(yawErr) < (overdriveActive ? 58.0f : 42.0f)) {
-                        mc.player.setYaw(mc.player.getYaw() + MathHelper.clamp(yawErr * (overdriveActive ? 0.58f : 0.45f), -maxYawStep, maxYawStep));
+                    if (Math.abs(yawErr) > 1.2f && Math.abs(yawErr) < 42.0f) {
+                        mc.player.setYaw(mc.player.getYaw() + MathHelper.clamp(yawErr * 0.45f, -11.0f, 11.0f));
                     }
                 }
             }
@@ -2315,28 +2233,8 @@ public class SpearCombatAssist extends Module {
                 droppedToMemoryThisTick = true;
                 pushHudNotice("目标暂离视距 · 已标记失踪信标(回视野秒重锁)");
             } else {
-                // Continuously update last-known 3D coordinates + Desync / Blink Enemy Counter Detector!
+                // Continuously update last-known 3D coordinates while target is tracked
                 rememberedLastPos = currentTarget.getBoundingBox().getCenter();
-                double rdx = currentTarget.getX() - currentTarget.lastX;
-                double rdy = currentTarget.getY() - currentTarget.lastY;
-                double rdz = currentTarget.getZ() - currentTarget.lastZ;
-                double rawSq = rdx * rdx + rdy * rdy + rdz * rdz;
-                long nowDs = System.currentTimeMillis();
-                if (rawSq > 12.25) {
-                    // Enemy just teleported / flushed (>3.5 blocks in 1 tick) — prime post-flush counter window!
-                    targetJustFlushedMs = nowDs;
-                    targetDesyncDetectedMs = nowDs;
-                    targetFrozenTicks = 0;
-                    pushHudNotice("⚡ 敌方刚闪现落位 · 立即俯冲反穿!");
-                } else if (!currentTarget.isOnGround() && rawSq < 0.0004) {
-                    targetFrozenTicks++;
-                    if (targetFrozenTicks == 4) {
-                        targetDesyncDetectedMs = nowDs;
-                        pushHudNotice("⚠ 敌方疑似攒包定格 · 立刻拉高变向!");
-                    }
-                } else {
-                    targetFrozenTicks = 0;
-                }
             }
         }
 
@@ -3578,14 +3476,12 @@ public class SpearCombatAssist extends Module {
         // --- B4. Hit Marker & Floating Damage Numbers ---
         renderHitEffects2D(ctx, sw, sh);
 
-        // --- C. Fighter-Jet Cockpit HUD (with Iron-Man Hexagonal Honeycomb Power-On / Weapons-Hot / Overdrive / Retract Animations!) ---
+        // --- C. Fighter-Jet Cockpit HUD (with Iron-Man Hexagonal Honeycomb Power-On / Weapons-Hot / Retract Animations!) ---
         long nowBootMs = System.currentTimeMillis();
-        long overdriveAge = nowBootMs - overdriveStartMs;
         long weaponsAge = nowBootMs - weaponsHotBootStartMs;
         long coolAge = nowBootMs - weaponsCoolStartMs;
-        boolean overdriveHoneycombActive = mc.player.isGliding() && takeoffBootAnim.get() && overdriveStartMs > 0L && overdriveAge >= 0L && overdriveAge < 1050L;
-        boolean weaponsHoneycombActive = !overdriveHoneycombActive && mc.player.isGliding() && takeoffBootAnim.get() && weaponsHotBootStartMs > 0L && weaponsAge >= 0L && weaponsAge < 1050L;
-        boolean coolHoneycombActive = !overdriveHoneycombActive && !weaponsHoneycombActive && mc.player.isGliding() && takeoffBootAnim.get() && weaponsCoolStartMs > 0L && coolAge >= 0L && coolAge < 1050L;
+        boolean weaponsHoneycombActive = mc.player.isGliding() && takeoffBootAnim.get() && weaponsHotBootStartMs > 0L && weaponsAge >= 0L && weaponsAge < 1050L;
+        boolean coolHoneycombActive = mc.player.isGliding() && !weaponsHoneycombActive && takeoffBootAnim.get() && weaponsCoolStartMs > 0L && coolAge >= 0L && coolAge < 1050L;
 
         if (showFlightHud.get() && (!flightHudOnlyGliding.get() || mc.player.isGliding())) {
             long bootAge = nowBootMs - takeoffBootStartMs;
@@ -3623,10 +3519,8 @@ public class SpearCombatAssist extends Module {
             }
         }
 
-        // Combat-Orange / Overdrive Crimson Iron-Man Honeycomb Wave when enabling modes OR Reverse-Retract Wave when disabling
-        if (overdriveHoneycombActive) {
-            renderIronManHoneycombBoot2D(ctx, sw, sh, overdriveAge, true, false);
-        } else if (weaponsHoneycombActive) {
+        // Combat-Orange Iron-Man Honeycomb Wave when enabling Enemy Lock Mode (Z ON) OR Reverse-Retract Wave when disabling (Z OFF)
+        if (weaponsHoneycombActive) {
             renderIronManHoneycombBoot2D(ctx, sw, sh, weaponsAge, true, false);
         } else if (coolHoneycombActive) {
             renderIronManHoneycombBoot2D(ctx, sw, sh, coolAge, false, true);
@@ -3849,12 +3743,11 @@ public class SpearCombatAssist extends Module {
         int tickLen = 16;
 
         boolean combatOrange = isCombatOrangeActive();
-        boolean crimsonOd = overdriveActive && mc.player.isGliding();
         SettingColor fc = flightHudColor.get();
-        int mainCol = crimsonOd ? 0xFFFF2A44 : (combatOrange ? 0xFFFF941C : ((fc.a << 24) | (fc.r << 16) | (fc.g << 8) | fc.b));
-        int dimCol = crimsonOd ? 0xCCFF3A54 : (combatOrange ? 0xCCFF8418 : (((Math.max(90, fc.a * 2 / 3)) << 24) | (fc.r << 16) | (fc.g << 8) | fc.b));
-        int faintCol = crimsonOd ? 0x66FF2A44 : (combatOrange ? 0x66FF7410 : (((Math.max(45, fc.a / 3)) << 24) | (fc.r << 16) | (fc.g << 8) | fc.b));
-        int horizonCol = crimsonOd ? 0xFFFFE040 : (combatOrange ? 0xFFFFCE3A : 0xFF00E5FF);
+        int mainCol = combatOrange ? 0xFFFF941C : ((fc.a << 24) | (fc.r << 16) | (fc.g << 8) | fc.b);
+        int dimCol = combatOrange ? 0xCCFF8418 : (((Math.max(90, fc.a * 2 / 3)) << 24) | (fc.r << 16) | (fc.g << 8) | fc.b);
+        int faintCol = combatOrange ? 0x66FF7410 : (((Math.max(45, fc.a / 3)) << 24) | (fc.r << 16) | (fc.g << 8) | fc.b);
+        int horizonCol = combatOrange ? 0xFFFFCE3A : 0xFF00E5FF;
         int warnCol = 0xFFFF5252;
         int goldCol = 0xFFFFD84A;
 
@@ -4277,29 +4170,19 @@ public class SpearCombatAssist extends Module {
                     ctx.drawText(mc.textRenderer, ttiStr, sideX, sy + 4, ttiCol, true);
                 }
 
-                // Real-time Desync / Post-Flush Counter OR Enemy Intent Tactical Pill right below the red rotating lock box!
-                String pillText = null;
-                int pillCol = 0xFFFFE040;
-                if (nowLockMs - targetJustFlushedMs < 1100L) {
-                    pillText = "⚡ 敌方刚闪现落位 · 立即反穿!";
-                    pillCol = 0xFFFFE040;
-                } else if (targetFrozenTicks >= 4 && nowLockMs - targetDesyncDetectedMs < 1500L) {
-                    pillText = "⚠ 敌方疑似攒包定格 · 拉高变向!";
-                    pillCol = 0xFFFF38A0;
-                } else if (enemyIntentAlerts.get()) {
+                // Real-time Enemy Intent Tactical Pill right below the red rotating lock box!
+                if (enemyIntentAlerts.get()) {
                     String[] intent = detectEnemyIntent(currentTarget);
                     if (intent != null) {
-                        pillText = intent[0];
-                        pillCol = Integer.parseUnsignedInt(intent[1], 16);
+                        String iText = intent[0];
+                        int iCol = Integer.parseUnsignedInt(intent[1], 16);
+                        int iw = mc.textRenderer.getWidth(iText);
+                        int ix = sx - iw / 2;
+                        int iy = sy + 21;
+                        ctx.fill(ix - 4, iy - 2, ix + iw + 4, iy + 10, 0xCC120A10);
+                        drawBoxOutline(ctx, ix - 4, iy - 2, iw + 8, 12, iCol);
+                        ctx.drawText(mc.textRenderer, iText, ix, iy, iCol, true);
                     }
-                }
-                if (pillText != null) {
-                    int iw = mc.textRenderer.getWidth(pillText);
-                    int ix = sx - iw / 2;
-                    int iy = sy + 21;
-                    ctx.fill(ix - 4, iy - 2, ix + iw + 4, iy + 10, 0xCC120A10);
-                    drawBoxOutline(ctx, ix - 4, iy - 2, iw + 8, 12, pillCol);
-                    ctx.drawText(mc.textRenderer, pillText, ix, iy, pillCol, true);
                 }
             } else {
                 // Target is OFF-SCREEN — keep tracking it and show a RED edge-of-screen directional arrow!
@@ -4475,11 +4358,8 @@ public class SpearCombatAssist extends Module {
 
         String obKeyName = obstacleToggleKey.get().isSet() ? obstacleToggleKey.get().toString() : "B";
         String ghKeyName = ghostToggleKey.get().isSet() ? ghostToggleKey.get().toString() : "N";
-        String odKeyName = overdriveKey.get().isSet() ? overdriveKey.get().toString() : "V";
-        String hotkeyLine = String.format(Locale.ROOT, "[%s]战机 [%s]火控 [%s]暴走:%s [%s]巡航 [%s]避障:%s [%s]虚影:%s [%s]解锁",
-            fighterKeyName, radarKeyName,
-            odKeyName, overdriveActive ? "开" : "关",
-            apKeyName,
+        String hotkeyLine = String.format(Locale.ROOT, "[%s]战机 [%s]火控 [%s]巡航 [%s]避障:%s [%s]虚影:%s [%s]解锁",
+            fighterKeyName, radarKeyName, apKeyName,
             obKeyName, obstacleAvoidance.get() ? "开" : "关",
             ghKeyName, airEscapeGhost.get() ? "开" : "关",
             cancelKeyName);
@@ -5326,17 +5206,10 @@ public class SpearCombatAssist extends Module {
                 : "◈ CRUISE MODE · 巡航模式已恢复 ◈";
             txtRgb = 0x0060F8FF;
         } else if (orangeCombat) {
-            if (overdriveActive) {
-                bootTxt = pct < 100
-                    ? String.format(Locale.ROOT, "◈ OVERDRIVE 暴走引擎点火... %d%% ◈", pct)
-                    : "◈ OVERDRIVE · 暴走模式启动 ◈";
-                txtRgb = 0x00FF384C;
-            } else {
-                bootTxt = pct < 100
-                    ? String.format(Locale.ROOT, "◈ 武器火控蜂巢加载中... %d%% ◈", pct)
-                    : "◈ WEAPONS HOT · 敌方锁定模式就绪 ◈";
-                txtRgb = 0x00FFB838;
-            }
+            bootTxt = pct < 100
+                ? String.format(Locale.ROOT, "◈ 武器火控蜂巢加载中... %d%% ◈", pct)
+                : "◈ WEAPONS HOT · 敌方锁定模式就绪 ◈";
+            txtRgb = 0x00FFB838;
         } else {
             bootTxt = pct < 100
                 ? String.format(Locale.ROOT, "◈ 座舱初始化中... %d%% ◈", pct)
