@@ -6,6 +6,7 @@ import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.entity.EquipmentSlot;
@@ -147,6 +148,14 @@ public class AirCombatElytraFly extends Module {
         lagbackCooldown = 0;
         takeoffCooldown = 0;
         replaceCooldown = 0;
+        // Prevent double-travel rubberband conflict if WaveXin BetterElytraFly is also enabled
+        if (Modules.get() != null) {
+            Module bef = Modules.get().get("better-elytra-fly");
+            if (bef != null && bef.isActive()) {
+                bef.toggle();
+                info("已自动关闭 WaveXin BetterElytraFly 防止飞行冲突");
+            }
+        }
     }
 
     @Override
@@ -170,14 +179,16 @@ public class AirCombatElytraFly extends Module {
         if (takeoffCooldown > 0) takeoffCooldown--;
         if (lagbackCooldown > 0) lagbackCooldown--;
 
-        // Rocketless Auto-Takeoff: as soon as player jumps off the ground with a usable Elytra, pop glide smoothly!
+        // Rocketless Auto-Takeoff: hold Space while airborne (or falling > 2.2 blocks) to pop glide cleanly without accidental stair-triggers!
         if (autoTakeoff.get() && hasElytra && !mc.player.isGliding() && takeoffCooldown == 0) {
-            boolean canDeploy = !mc.player.isOnGround()
+            boolean wantsTakeoff = (mc.currentScreen == null && mc.options.jumpKey.isPressed() && mc.player.getVelocity().y < 0.16)
+                || mc.player.fallDistance > 2.2f;
+            boolean canDeploy = wantsTakeoff
+                && !mc.player.isOnGround()
                 && !mc.player.isTouchingWater()
                 && !mc.player.isInLava()
                 && !mc.player.hasVehicle()
-                && !mc.player.getAbilities().flying
-                && mc.player.getVelocity().y < 0.08;
+                && !mc.player.getAbilities().flying;
             if (canDeploy && mc.getNetworkHandler() != null) {
                 mc.getNetworkHandler().sendPacket(new ClientCommandC2SPacket(mc.player, ClientCommandC2SPacket.Mode.START_FALL_FLYING));
                 mc.player.startGliding();
