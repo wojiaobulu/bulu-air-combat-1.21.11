@@ -1,0 +1,8 @@
+{
+  "gpws_pull_up": {
+    "subtitle": "GPWS Pull Up Warning",
+    "sounds": [
+      "bep:gpws_pull_up"
+    ]
+  }
+}
