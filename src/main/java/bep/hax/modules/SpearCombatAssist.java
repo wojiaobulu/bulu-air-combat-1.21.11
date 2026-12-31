@@ -9,6 +9,7 @@ import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
+import meteordevelopment.meteorclient.systems.friends.Friend;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
@@ -40,7 +41,9 @@ import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket;
+import net.minecraft.network.packet.s2c.play.ChatMessageS2CPacket;
 import net.minecraft.network.packet.s2c.play.EntityStatusS2CPacket;
+import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
 import net.minecraft.particle.ParticleTypes;
 import net.minecraft.registry.Registries;
 import net.minecraft.sound.SoundEvent;
@@ -54,7 +57,9 @@ import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -267,6 +272,42 @@ public class SpearCombatAssist extends Module {
         .range(0.0, 6.0)
         .sliderRange(0.0, 5.0)
         .visible(autoLockThrust::get)
+        .build()
+    );
+
+    private final Setting<Boolean> ghostEvasionPredict = sgSpear.add(new BoolSetting.Builder()
+        .name("spear-ghost-evasion-predict")
+        .description("Uses the 3D Escape Ghost curve (turn-rate + A/D zig-zag damping + live TTI) to predict and attack where an evading enemy will juke.")
+        .defaultValue(true)
+        .visible(autoLockThrust::get)
+        .build()
+    );
+
+    private final Setting<Boolean> pursuitFireworkBoost = sgSpear.add(new BoolSetting.Builder()
+        .name("spear-pursuit-firework-boost")
+        .description("ElytraTarget-style pursuit booster: automatically fires a safe non-explosive Firework Rocket when locked onto an enemy and speed drops (or right after a totem pop), then swaps right back to your Spear.")
+        .defaultValue(true)
+        .visible(autoLockThrust::get)
+        .build()
+    );
+
+    private final Setting<Double> pursuitFireworkMinSpeed = sgSpear.add(new DoubleSetting.Builder()
+        .name("pursuit-firework-min-speed")
+        .description("Airspeed threshold (m/s) below which a safe pursuit boost firework is automatically fired while chasing a locked target.")
+        .defaultValue(30.0)
+        .range(12.0, 45.0)
+        .sliderRange(15.0, 42.0)
+        .visible(() -> autoLockThrust.get() && pursuitFireworkBoost.get())
+        .build()
+    );
+
+    private final Setting<Double> pursuitFireworkCooldown = sgSpear.add(new DoubleSetting.Builder()
+        .name("pursuit-firework-cooldown")
+        .description("Minimum seconds between automatic pursuit boost fireworks.")
+        .defaultValue(1.1)
+        .range(0.5, 4.0)
+        .sliderRange(0.6, 3.0)
+        .visible(() -> autoLockThrust.get() && pursuitFireworkBoost.get())
         .build()
     );
 
@@ -734,6 +775,21 @@ public class SpearCombatAssist extends Module {
         .build()
     );
 
+    private final Setting<Keybind> wingmanAddKey = sgFlightHud.add(new KeybindSetting.Builder()
+        .name("wingman-add-key")
+        .description("Hold this key for 5s while locked onto a player to grant [F] Whitelist (Green Wingman, never locked; removable in Right-Shift panel).")
+        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_C))
+        .build()
+    );
+
+    private final Setting<List<String>> wingmanWhitelist = sgFlightHud.add(new StringListSetting.Builder()
+        .name("wingman-whitelist")
+        .description("绿色僚机 [F] 白名单：列表内玩家不会被火控锁定，并永久显示绿色僚机标识。在此面板点击减号即可解除白名单。")
+        .defaultValue(new ArrayList<>())
+        .onChanged(this::onWingmanListChanged)
+        .build()
+    );
+
     private final Setting<Boolean> showAttitudeBall = sgFlightHud.add(new BoolSetting.Builder()
         .name("show-attitude-ball")
         .description("Displays a real aircraft Attitude Indicator (ADI / 斜度姿态仪) in the bottom-left corner showing live pitch, artificial horizon, and simulated turn bank/roll angle.")
@@ -750,8 +806,8 @@ public class SpearCombatAssist extends Module {
 
     private final Setting<Boolean> vanillaJetExhaust = sgFlightHud.add(new BoolSetting.Builder()
         .name("vanilla-jet-exhaust")
-        .description("VANILLA-VISIBLE TO ALL PLAYERS: in Fighter-Jet Mode (0) at >=25 m/s, silently fires safe non-explosive Firework Rockets from your hotbar to leave a roaring white-spark jet afterburner plume everyone on the server can see!")
-        .defaultValue(true)
+        .description("VANILLA-VISIBLE TO ALL PLAYERS: silently fires safe non-explosive Firework Rockets for visual exhaust (OFF by default to avoid conflicting with Pursuit Firework Boost).")
+        .defaultValue(false)
         .build()
     );
 
@@ -836,6 +892,10 @@ public class SpearCombatAssist extends Module {
     private Vec3d prevTargetVel2 = Vec3d.ZERO;
     private Vec3d targetAccel = Vec3d.ZERO;
     private int prevTargetVelId = -1;
+    private double targetYawRateRad = 0.0;
+    private double targetZigZagFactor = 0.0;
+    private boolean targetEvadingActive = false;
+    private Vec3d lastGhostInterceptPos = null;
     private double smoothedVertBps = 0.0;
     private double smoothedRollDeg = 0.0;
     private double smoothedGForce = 1.0;
@@ -887,7 +947,6 @@ public class SpearCombatAssist extends Module {
     private float lastHitMarkerDmg = 0.0f;
     private final Deque<Vec3d> wingtipLeftTrail = new ArrayDeque<>();
     private final Deque<Vec3d> wingtipRightTrail = new ArrayDeque<>();
-    private final Deque<Vec3d> centerJetTrail = new ArrayDeque<>();
     private static final ItemStack TOTEM_ICON_STACK = new ItemStack(Items.TOTEM_OF_UNDYING);
     private String lastPopPlayerName = "";
     private int lastPopCount = 0;
@@ -899,6 +958,36 @@ public class SpearCombatAssist extends Module {
     private int sessionKillStreak = 0;
     private final Vector3d hudTarget2d = new Vector3d();
     private final Vector3d projTemp2d = new Vector3d();
+    private long lastRender2DNanos = 0L;
+    private double lastFrameDtSec = 0.016;
+    private double smoothLockFbX = 0.0;
+    private double smoothLockFbY = 0.0;
+    private double smoothLock3dX = 0.0;
+    private double smoothLock3dY = 0.0;
+    private double smoothLock3dZ = 0.0;
+    private double smoothLockRadius = 17.5;
+    private int smoothLockTargetId = -1;
+    private boolean smoothLockHas3d = false;
+    private float pursuitDimAlpha = 0.0f;
+    private static final int MAX_WINGMEN = 5;
+    private double wingmanHoldSec = 0.0;
+    private int wingmanHoldTargetId = -1;
+    private long lastWingmanBeepMs = 0L;
+    private final List<String> prevWingmanSnapshot = new ArrayList<>();
+    private String wingmanSosName = "";
+    private UUID wingmanSosUuid = null;
+    private String wingmanSosReason = "";
+    private long wingmanSosTimeMs = 0L;
+    private final Map<UUID, Long> wingmanSosCooldown = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> wingmanInviteCooldownMs = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> pendingWingmanInvites = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> incomingWingmanInvites = new java.util.concurrent.ConcurrentHashMap<>();
+    private int prevSelfHurtTime = 0;
+    private float prevSelfTotalHp = -1.0f;
+    private float prevSelfHealth = -1.0f;
+    private long selfHitHoneycombStartMs = 0L;
+    private long lastLowHpAlarmMs = 0L;
+    private boolean autopilotCruiseSpeedRestored = false;
 
     public SpearCombatAssist() {
         super(Bep.CATEGORY, "spear-combat-assist", "Attack range ring, Air PvP enemy hitboxes with velocity lead, and free-movement spear auto-lock thrust.");
@@ -940,15 +1029,46 @@ public class SpearCombatAssist extends Module {
         return takeoffBootAnim.get() && landingShutdownStartMs > 0L && landAge >= 0L && landAge < 1120L;
     }
 
-    /** Vertical pixel offset to push vanilla top-right potion status icons cleanly below Fuel Drum + Totem Counter. */
+    /** Vertical pixel offset to push vanilla top-right potion status icons cleanly below Fuel Drum + Totem Counter + Wingman Roster Card. */
     public int getStatusEffectOffsetY() {
         if (!isActive()) return 0;
         boolean fuel = showElytraFuel.get();
         boolean totem = showTotemCounter.get();
-        if (fuel && totem) return 78;
-        if (fuel) return 50;
-        if (totem) return 36;
-        return 0;
+        int base = (fuel && totem) ? 78 : (fuel ? 50 : (totem ? 36 : 0));
+        int wmCount = Math.min(MAX_WINGMEN, wingmanWhitelist.get().size());
+        if (wmCount > 0) {
+            if (base == 0) base = 8;
+            int logicalH = 14 + wmCount * 13;
+            int scaledH = (int) Math.ceil(logicalH * 0.72f) + 5;
+            base += scaledH;
+        }
+        return base;
+    }
+
+    @Override
+    public void onActivate() {
+        // Auto-purge own name if it was ever erroneously added to wingmanWhitelist
+        if (mc.player != null) {
+            String myName = mc.player.getName().getString();
+            List<String> cur = new ArrayList<>(wingmanWhitelist.get());
+            if (cur.removeIf(n -> n == null || n.isEmpty() || n.equalsIgnoreCase(myName))) {
+                wingmanWhitelist.set(cur);
+            }
+        }
+        prevWingmanSnapshot.clear();
+        prevWingmanSnapshot.addAll(wingmanWhitelist.get());
+        // Disable legacy cosmetic firework exhaust & any conflicting firework-consuming modules so Pursuit Boost has exclusive control!
+        if (pursuitFireworkBoost.get() && vanillaJetExhaust.get()) {
+            vanillaJetExhaust.set(false);
+        }
+        if (Modules.get() != null) {
+            for (String conflictMod : new String[] { "rocket-man", "rocket-jump", "afk-vanilla-fly", "elytra-boost", "elytra-fly" }) {
+                Module m = Modules.get().get(conflictMod);
+                if (m != null && m.isActive()) {
+                    m.toggle();
+                }
+            }
+        }
     }
 
     @Override
@@ -1025,6 +1145,10 @@ public class SpearCombatAssist extends Module {
         prevTargetVel2 = Vec3d.ZERO;
         targetAccel = Vec3d.ZERO;
         prevTargetVelId = -1;
+        targetYawRateRad = 0.0;
+        targetZigZagFactor = 0.0;
+        targetEvadingActive = false;
+        lastGhostInterceptPos = null;
         hudNoticeText = "";
         hudNoticeTimeMs = 0L;
         totemPops.clear();
@@ -1038,10 +1162,30 @@ public class SpearCombatAssist extends Module {
         lastSpearContactId = -1;
         wingtipLeftTrail.clear();
         wingtipRightTrail.clear();
-        centerJetTrail.clear();
         lastPopPlayerName = "";
         lastPopCount = 0;
         lastPopTimeMs = 0L;
+        lastRender2DNanos = 0L;
+        smoothLockTargetId = -1;
+        smoothLockHas3d = false;
+        pursuitDimAlpha = 0.0f;
+        wingmanHoldSec = 0.0;
+        wingmanHoldTargetId = -1;
+        wingmanSosName = "";
+        wingmanSosUuid = null;
+        wingmanSosReason = "";
+        wingmanSosTimeMs = 0L;
+        wingmanSosCooldown.clear();
+        pendingWingmanInvites.clear();
+        incomingWingmanInvites.clear();
+        prevSelfHurtTime = 0;
+        prevSelfTotalHp = -1.0f;
+        prevSelfHealth = -1.0f;
+        pendingSpearRejoust = false;
+        spearResetDoneForPass = false;
+        autopilotCruiseSpeedRestored = false;
+        selfHitHoneycombStartMs = 0L;
+        lastLowHpAlarmMs = 0L;
         recentDamagedMs.clear();
         celebratedKillIds.clear();
         lastKillTargetName = "";
@@ -1052,13 +1196,35 @@ public class SpearCombatAssist extends Module {
     @EventHandler
     private void onPacketReceive(PacketEvent.Receive event) {
         if (mc.world == null || mc.player == null) return;
-        if (event.packet instanceof EntityStatusS2CPacket pkt && pkt.getStatus() == 35) {
+        if (event.packet instanceof GameMessageS2CPacket gm) {
+            String raw = gm.content().getString();
+            mc.execute(() -> handleIncomingWingmanChat(raw));
+        } else if (event.packet instanceof ChatMessageS2CPacket cm) {
+            String raw = cm.unsignedContent() != null ? cm.unsignedContent().getString() : cm.body().content();
+            mc.execute(() -> handleIncomingWingmanChat(raw));
+        } else if (event.packet instanceof EntityStatusS2CPacket pkt && pkt.getStatus() == 35) {
             Entity ent = pkt.getEntity(mc.world);
-            if (ent instanceof PlayerEntity popped && popped != mc.player
+            if (ent instanceof PlayerEntity popped && popped != mc.player && isWingman(popped)) {
+                // Wingman popped a Totem -> trigger immediate Wingman SOS alert!
+                wingmanSosName = popped.getName().getString();
+                wingmanSosUuid = popped.getUuid();
+                wingmanSosReason = "破图腾!";
+                wingmanSosTimeMs = System.currentTimeMillis();
+                wingmanSosCooldown.put(popped.getUuid(), wingmanSosTimeMs);
+                if (radarLockSound.get()) {
+                    float vol = radarSoundVolume.get().floatValue();
+                    mc.execute(() -> {
+                        if (mc.getSoundManager() != null) {
+                            mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 1.55f, vol));
+                            mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BIT.value(), 1.85f, vol * 0.85f));
+                        }
+                    });
+                }
+            } else if (ent instanceof PlayerEntity popped && popped != mc.player
                 && currentTarget != null && popped.getId() == currentTarget.getId()) {
                 int count = totemPops.merge(popped.getUuid(), 1, Integer::sum);
-                // Totem-pop finish window: briefly delay break-off (~0.4s) so we can land the lethal follow-up!
-                totemFinishTicks = 8;
+                // Relentless Totem-Pop Combo Window (4.0s): stay 100% glued for back-to-back totem pops!
+                totemFinishTicks = 80;
                 // Only announce on HUD banner when our LOCKED target has popped >= 3 consecutive totems
                 if (count >= 3) {
                     lastPopPlayerName = popped.getName().getString();
@@ -1303,6 +1469,196 @@ public class SpearCombatAssist extends Module {
         return e.getType().getSpawnGroup() == SpawnGroup.MONSTER;
     }
 
+    /** Finds an online player (other than self) whose username appears in a whisper/chat line (server-format independent). */
+    private String findOtherOnlinePlayerInMsg(String lowerMsg) {
+        if (mc.player == null || mc.getNetworkHandler() == null) return null;
+        String myLower = mc.player.getName().getString().toLowerCase(Locale.ROOT);
+        String best = null;
+        for (var entry : mc.getNetworkHandler().getPlayerList()) {
+            if (entry.getProfile() == null || entry.getProfile().name() == null) continue;
+            String n = entry.getProfile().name();
+            String nl = n.toLowerCase(Locale.ROOT);
+            if (nl.isEmpty() || nl.equals(myLower)) continue;
+            if (lowerMsg.contains(nl)) {
+                if (best == null || n.length() > best.length()) {
+                    best = n;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Extracts explicit sender name from protocol tag like "[空战僚机申请|FROM:PlayerA]" or returns null. */
+    private String extractProtocolSender(String cleanMsg) {
+        int idx = cleanMsg.indexOf("|FROM:");
+        if (idx < 0) return null;
+        int start = idx + 6;
+        int end = cleanMsg.indexOf(']', start);
+        if (end <= start) return null;
+        String name = cleanMsg.substring(start, end).trim();
+        return name.isEmpty() ? null : name;
+    }
+
+    /** Binds a player into local Green Wingman [F] whitelist + Friends on the main thread, optionally sending mutual ACK. */
+    private void bindWingmanOnMainThread(String rawName, boolean sendMutualAck) {
+        mc.execute(() -> {
+            if (mc.world == null || mc.player == null || rawName == null || rawName.isEmpty()) return;
+            String myName = mc.player.getName().getString();
+            if (rawName.equalsIgnoreCase(myName)) return; // NEVER bind self as own wingman!
+
+            PlayerEntity matchedPlayer = null;
+            for (PlayerEntity p : mc.world.getPlayers()) {
+                if (p != mc.player && p.getName().getString().equalsIgnoreCase(rawName)) {
+                    matchedPlayer = p;
+                    break;
+                }
+            }
+            String exactName = (matchedPlayer != null) ? matchedPlayer.getName().getString() : rawName;
+            if (exactName.equalsIgnoreCase(myName)) return;
+
+            List<String> curList = new ArrayList<>(wingmanWhitelist.get());
+            curList.removeIf(n -> n == null || n.isEmpty() || n.equalsIgnoreCase(myName));
+            boolean already = curList.stream().anyMatch(n -> n.equalsIgnoreCase(exactName));
+            if (!already && curList.size() >= MAX_WINGMEN) {
+                pushHudNotice("⚠ 僚机白名单已满 (5/5)，无法绑定 " + exactName);
+                return;
+            }
+            if (!already) {
+                curList.add(exactName);
+                wingmanWhitelist.set(curList);
+            }
+            if (matchedPlayer != null && Friends.get() != null && !Friends.get().isFriend(matchedPlayer)) {
+                Friends.get().add(new Friend(matchedPlayer));
+            }
+            if (currentTarget != null && currentTarget.getName().getString().equalsIgnoreCase(exactName)) {
+                currentTarget = null;
+                acquiringTarget = null;
+                rememberedLockUuid = null;
+                rememberedLockName = "";
+                rememberedLastPos = null;
+                gazeAccumSec = 0.0;
+                gazeGraceSec = 0.0;
+                lastTargetId = -1;
+                lockedTicks = 0;
+                stopCharge();
+                releaseNudgeKeys();
+            }
+            if (sendMutualAck && mc.getNetworkHandler() != null) {
+                mc.getNetworkHandler().sendChatCommand("msg " + exactName + " [空战僚机已绑定|FROM:" + myName + "] 双向绿色僚机绑定成功！双方已互相可见状态。");
+            }
+            pushHudNotice("✦ 双向僚机绑定成功！" + exactName + " 已加入绿色僚机 [F] (" + wingmanWhitelist.get().size() + "/5)");
+            if (radarLockSound.get() && mc.getSoundManager() != null) {
+                float vol = radarSoundVolume.get().floatValue();
+                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 1.45f, vol));
+                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 1.85f, vol));
+            }
+        });
+    }
+
+    /** Processes incoming chat/whisper messages for mutual two-way Wingman ([F]) consent & binding! */
+    private void handleIncomingWingmanChat(String rawMsg) {
+        if (rawMsg == null || rawMsg.isEmpty() || mc.player == null) return;
+        String clean = rawMsg.replaceAll("§.", "").trim();
+        String lowerMsg = clean.toLowerCase(Locale.ROOT);
+        String myName = mc.player.getName().getString();
+        String myLower = myName.toLowerCase(Locale.ROOT);
+        boolean isSelfEcho = clean.startsWith("你") || clean.startsWith("私聊发送") || clean.startsWith("发送给")
+            || lowerMsg.contains(myLower + " ->") || lowerMsg.startsWith(myLower + ":") || lowerMsg.startsWith("<" + myLower + ">");
+        long now = System.currentTimeMillis();
+
+        // 1) Incoming Wingman invite from another player
+        if (clean.contains("[空战僚机申请")) {
+            String protoSender = extractProtocolSender(clean);
+            if (protoSender != null && protoSender.equalsIgnoreCase(myName)) return; // Our own outgoing echo!
+            if (protoSender == null && isSelfEcho) return;
+            String sender = (protoSender != null) ? protoSender : findOtherOnlinePlayerInMsg(lowerMsg);
+            if (sender != null && !sender.equalsIgnoreCase(myName)) {
+                incomingWingmanInvites.put(sender.toLowerCase(Locale.ROOT), now);
+            }
+            final String senderLbl = (sender != null && !sender.equalsIgnoreCase(myName)) ? sender : "玩家";
+            mc.execute(() -> {
+                pushHudNotice("✦ 收到 " + senderLbl + " 的僚机申请 · 私聊回复「同意」即可双向绑定!");
+                if (radarLockSound.get() && mc.getSoundManager() != null) {
+                    mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_CHIME.value(), 1.55f, radarSoundVolume.get().floatValue() * 0.8f));
+                }
+            });
+            return;
+        }
+
+        // 2) Incoming mutual bind confirmation ACK -> receiver automatically binds SENDER (never self!) so BOTH see each other's status!
+        if (clean.contains("[空战僚机已绑定")) {
+            String protoSender = extractProtocolSender(clean);
+            if (protoSender != null && protoSender.equalsIgnoreCase(myName)) return; // Our own outgoing echo!
+            if (protoSender == null && isSelfEcho) return;
+            String senderToBind = protoSender;
+            if (senderToBind == null) {
+                for (var entry : incomingWingmanInvites.entrySet()) {
+                    if (now - entry.getValue() > 90000L) continue;
+                    if (lowerMsg.contains(entry.getKey())) {
+                        senderToBind = entry.getKey();
+                        break;
+                    }
+                }
+                if (senderToBind == null) {
+                    senderToBind = findOtherOnlinePlayerInMsg(lowerMsg);
+                }
+            }
+            if (senderToBind != null && !senderToBind.equalsIgnoreCase(myName)) {
+                incomingWingmanInvites.remove(senderToBind.toLowerCase(Locale.ROOT));
+                bindWingmanOnMainThread(senderToBind, false);
+            }
+            return;
+        }
+
+        // 3) Sender waiting for target's "同意" reply -> bind locally AND send mutual ACK back to target!
+        if (pendingWingmanInvites.isEmpty() || isSelfEcho) return;
+        boolean isAccept = lowerMsg.contains("同意") || lowerMsg.contains("接受") || lowerMsg.contains("accept")
+            || lowerMsg.endsWith(" yes") || lowerMsg.endsWith(":yes") || lowerMsg.endsWith("：yes")
+            || lowerMsg.endsWith(" ok") || lowerMsg.endsWith(":ok") || lowerMsg.endsWith("：ok");
+        if (!isAccept) return;
+
+        String matchedKey = null;
+        for (var entry : pendingWingmanInvites.entrySet()) {
+            if (now - entry.getValue() > 60000L) continue;
+            if (lowerMsg.contains(entry.getKey())) {
+                matchedKey = entry.getKey();
+                break;
+            }
+        }
+        if (matchedKey == null) return;
+        pendingWingmanInvites.remove(matchedKey);
+        String exact = findOtherOnlinePlayerInMsg(lowerMsg);
+        bindWingmanOnMainThread(exact != null ? exact : matchedKey, true);
+    }
+
+    /** Syncs manual removals in the Right-Shift Wingman Whitelist panel with Meteor's Friends list & enforces max 5 wingmen! */
+    private void onWingmanListChanged(List<String> newList) {
+        if (newList.size() > MAX_WINGMEN) {
+            List<String> trimmed = new ArrayList<>(newList.subList(0, MAX_WINGMEN));
+            wingmanWhitelist.set(trimmed);
+            return;
+        }
+        for (String oldName : prevWingmanSnapshot) {
+            boolean stillPresent = newList.stream().anyMatch(n -> n.equalsIgnoreCase(oldName));
+            if (!stillPresent && Friends.get() != null) {
+                Friend f = Friends.get().get(oldName);
+                if (f != null) Friends.get().remove(f);
+            }
+        }
+        prevWingmanSnapshot.clear();
+        prevWingmanSnapshot.addAll(newList);
+    }
+
+    /** Returns true if player is an authorized Green Wingman ([F] Whitelist or Meteor Friend). */
+    private boolean isWingman(PlayerEntity p) {
+        if (p == null) return false;
+        String name = p.getName().getString();
+        for (String w : wingmanWhitelist.get()) {
+            if (w != null && w.equalsIgnoreCase(name)) return true;
+        }
+        return ignoreFriends.get() && Friends.get() != null && Friends.get().isFriend(p);
+    }
+
     private boolean isValidEntity(Entity e, boolean forCombatLock) {
         if (!(e instanceof LivingEntity living)) return false;
         if (living == mc.player || !living.isAlive() || living instanceof ArmorStandEntity) return false;
@@ -1310,7 +1666,7 @@ public class SpearCombatAssist extends Module {
         if (living instanceof PlayerEntity p) {
             if (!targetPlayers.get()) return false;
             if (p.isSpectator() || p.isCreative()) return false;
-            if (ignoreFriends.get() && Friends.get().isFriend(p)) return false;
+            if (isWingman(p)) return false;
             return true;
         }
 
@@ -1364,16 +1720,21 @@ public class SpearCombatAssist extends Module {
         return true;
     }
 
-    /** Multi-Point Hitbox Aim: evaluates 3 interior points on the predicted hitbox and picks the best unobstructed point. */
+    /** Multi-Point Hitbox Aim: evaluates 3 interior points on the predicted hitbox (biased to lower-mid torso so spear never whiffs over head!). */
     private Vec3d selectBestHitboxPoint(Vec3d eyeOrigin, Box predictedBox, Vec3d targetVel) {
         Box inner = predictedBox.contract(0.06);
         if (inner.getLengthX() <= 0.05 || inner.getLengthY() <= 0.05 || inner.getLengthZ() <= 0.05) {
             inner = predictedBox;
         }
-        Vec3d center = inner.getCenter();
+        double h = predictedBox.getLengthY();
+        double lowY = predictedBox.minY + h * 0.25;
+        double midLowY = predictedBox.minY + h * 0.40;
+        double highCapY = predictedBox.minY + h * 0.52;
+
+        Vec3d center = new Vec3d((inner.minX + inner.maxX) * 0.5, midLowY, (inner.minZ + inner.maxZ) * 0.5);
         Vec3d closest = new Vec3d(
             MathHelper.clamp(eyeOrigin.x, inner.minX, inner.maxX),
-            MathHelper.clamp(eyeOrigin.y, inner.minY, inner.maxY),
+            MathHelper.clamp(eyeOrigin.y, lowY, highCapY),
             MathHelper.clamp(eyeOrigin.z, inner.minZ, inner.maxZ)
         );
         Vec3d velLeadPt = center;
@@ -1381,7 +1742,7 @@ public class SpearCombatAssist extends Module {
             Vec3d vdir = targetVel.normalize();
             velLeadPt = new Vec3d(
                 MathHelper.clamp(center.x + vdir.x * 0.16, inner.minX, inner.maxX),
-                MathHelper.clamp(center.y + vdir.y * 0.16, inner.minY, inner.maxY),
+                MathHelper.clamp(center.y + vdir.y * 0.12, lowY, highCapY),
                 MathHelper.clamp(center.z + vdir.z * 0.16, inner.minZ, inner.maxZ)
             );
         }
@@ -1465,8 +1826,71 @@ public class SpearCombatAssist extends Module {
     private Vec3d predictTargetOffset(LivingEntity target, double leadTicks) {
         Vec3d vel = smoothedEnemyVel.getOrDefault(target.getId(), getRealVelocity(target));
         if (leadTicks <= 0.01) return Vec3d.ZERO;
-        Vec3d acc = (prevTargetVelId == target.getId()) ? targetAccel : Vec3d.ZERO;
+        boolean isTracked = (prevTargetVelId == target.getId());
+        Vec3d acc = isTracked ? targetAccel : Vec3d.ZERO;
         double t = leadTicks + getServerPingLeadTicks();
+
+        // Ghost-Guided Curved Turn + Zig-Zag Damped Evasion Predictor!
+        double horizSpd = Math.hypot(vel.x, vel.z);
+        if (ghostEvasionPredict.get() && isTracked && horizSpd >= 0.09) {
+            double omega = targetYawRateRad;
+            double ox, oz;
+            if (Math.abs(omega) >= 0.022 && targetZigZagFactor < 0.55) {
+                // Smoothly integrate curved Elytra banking / turning arc along Escape Ghost
+                int steps = MathHelper.clamp((int) Math.ceil(t * 2.0), 2, 16);
+                double dt = t / steps;
+                double cvx = vel.x, cvz = vel.z;
+                ox = 0.0;
+                oz = 0.0;
+                double curOmega = omega;
+                for (int s = 0; s < steps; s++) {
+                    double dAng = curOmega * dt;
+                    double cs = Math.cos(dAng), sn = Math.sin(dAng);
+                    double nvx = cvx * cs - cvz * sn;
+                    double nvz = cvx * sn + cvz * cs;
+                    ox += (cvx + nvx) * 0.5 * dt;
+                    oz += (cvz + nvz) * 0.5 * dt;
+                    cvx = nvx;
+                    cvz = nvz;
+                    // Gentle angular decay so long-horizon ghosts don't over-curl in circles
+                    curOmega *= Math.pow(0.92, dt);
+                }
+            } else {
+                double halfT2 = 0.5 * t * t;
+                // Dampen acceleration when A/D zig-zagging so we don't overshoot on a fake-out
+                double accScale = 1.0 - 0.70 * targetZigZagFactor;
+                ox = vel.x * t + acc.x * halfT2 * accScale;
+                oz = vel.z * t + acc.z * halfT2 * accScale;
+            }
+
+            // If enemy is rapidly A/D zig-zagging perpendicular to our line of sight, dampen lateral excursion
+            if (targetZigZagFactor > 0.20 && mc.player != null) {
+                Vec3d los = new Vec3d(target.getX() - mc.player.getX(), 0.0, target.getZ() - mc.player.getZ());
+                double losLen = los.length();
+                if (losLen > 0.5) {
+                    Vec3d losN = los.multiply(1.0 / losLen);
+                    Vec3d horizOff = new Vec3d(ox, 0.0, oz);
+                    double par = horizOff.dotProduct(losN);
+                    Vec3d parVec = losN.multiply(par);
+                    Vec3d perpVec = horizOff.subtract(parVec);
+                    double damp = 1.0 - 0.52 * targetZigZagFactor;
+                    Vec3d finalH = parVec.add(perpVec.multiply(damp));
+                    ox = finalH.x;
+                    oz = finalH.z;
+                }
+            }
+
+            double halfT2 = 0.5 * t * t;
+            double oy = vel.y * t * 0.85 + acc.y * halfT2 * 0.60;
+            Vec3d off = new Vec3d(ox, oy, oz);
+            double maxMag = Math.max(0.75, vel.length() * t * 1.40 + 0.35);
+            double mag = off.length();
+            if (mag > maxMag && mag > 1e-4) {
+                off = off.multiply(maxMag / mag);
+            }
+            return off;
+        }
+
         double halfT2 = 0.5 * t * t;
         double ox = vel.x * t + acc.x * halfT2;
         double oy = vel.y * t * 0.85 + acc.y * halfT2 * 0.65;
@@ -1485,27 +1909,47 @@ public class SpearCombatAssist extends Module {
         double ey = MathHelper.lerp(tickDelta, target.lastY, target.getY());
         double ez = MathHelper.lerp(tickDelta, target.lastZ, target.getZ());
         Box box = target.getBoundingBox().offset(ex - target.getX(), ey - target.getY(), ez - target.getZ());
-        Vec3d center = box.getCenter();
-        Vec3d vel = getRealVelocity(target);
+        Vec3d center = new Vec3d((box.minX + box.maxX) * 0.5, box.minY + box.getLengthY() * 0.40, (box.minZ + box.maxZ) * 0.5);
+        Vec3d vel = smoothedEnemyVel.getOrDefault(target.getId(), getRealVelocity(target));
         double targetSpeed = vel.length();
         double accelMag = (prevTargetVelId == target.getId()) ? targetAccel.length() : 0.0;
 
-        // Inside 8.0m Spear impact zone: 2nd-order quadratic strafe/curve prediction (v*t + 0.5*a*t^2) + Multi-Point Aim!
+        // Inside 8.0m Spear impact zone: Ghost-Guided Evasive Intercept using real Time-To-Impact!
         if (dist <= 8.0) {
-            if (targetSpeed < 0.08 && accelMag < 0.04) {
+            if (targetSpeed < 0.07 && accelMag < 0.04) {
+                lastGhostInterceptPos = null;
                 return selectBestHitboxPoint(mc.player.getEyePos(), box, vel);
             }
-            double leadTicks = target.isGliding() ? 1.25 : 1.05;
+            double leadTicks;
+            if (ghostEvasionPredict.get() && targetEvadingActive) {
+                double closingBpt = Math.max(0.85, getRelativeClosingSpeedBps(target) / 20.0);
+                double rawTti = dist / closingBpt;
+                leadTicks = MathHelper.clamp(rawTti * 0.92, target.isGliding() ? 1.25 : 1.00, target.isGliding() ? 3.8 : 2.6);
+            } else {
+                leadTicks = target.isGliding() ? 1.25 : 1.05;
+            }
             Vec3d predOff = predictTargetOffset(target, leadTicks);
             Box predBox = box.offset(predOff.x, predOff.y, predOff.z);
-            return selectBestHitboxPoint(mc.player.getEyePos(), predBox, vel);
+            Vec3d bestPt = selectBestHitboxPoint(mc.player.getEyePos(), predBox, vel);
+            if (ghostEvasionPredict.get() && targetEvadingActive && predOff.lengthSquared() > 0.04) {
+                lastGhostInterceptPos = bestPt;
+            } else {
+                lastGhostInterceptPos = null;
+            }
+            return bestPt;
         }
 
-        // Approach / Interception (>8m): true chord interception so our fighter cuts across their turn!
+        // Approach / Interception (>8m): true curved Ghost-arc chord interception so our fighter cuts across their evasion!
         double mySpeed = Math.max(0.9, getRealVelocity(mc.player).length());
-        double tIntercept = MathHelper.clamp(dist / mySpeed, 1.0, Math.max(1.6, aimLeadTicks.get() + 1.5));
-        Vec3d predOff = predictTargetOffset(target, tIntercept * 0.85);
-        return center.add(predOff);
+        double tIntercept = MathHelper.clamp(dist / mySpeed, 1.0, Math.max(1.8, aimLeadTicks.get() + 2.0));
+        Vec3d predOff = predictTargetOffset(target, tIntercept * (ghostEvasionPredict.get() && targetEvadingActive ? 0.92 : 0.85));
+        Vec3d interceptPt = center.add(predOff);
+        if (ghostEvasionPredict.get() && targetEvadingActive && predOff.lengthSquared() > 0.09) {
+            lastGhostInterceptPos = interceptPt;
+        } else {
+            lastGhostInterceptPos = null;
+        }
+        return interceptPt;
     }
 
     /** Computes exact 1.21.11 KineticWeapon relative closing speed (m/s) along the player-to-target axis. */
@@ -1575,30 +2019,64 @@ public class SpearCombatAssist extends Module {
             stopCharge();
             releaseNudgeKeys();
             releaseFighterHeightKeys();
+            releaseAutopilotKeys();
+            autopilotActive = false;
+            autopilotCruiseSpeedRestored = false;
+            if (voidDrivingClimb && mc.options != null) {
+                mc.options.jumpKey.setPressed(false);
+                voidDrivingClimb = false;
+            }
+            if (obstacleDrivingClimb && mc.options != null) {
+                mc.options.jumpKey.setPressed(false);
+                obstacleDrivingClimb = false;
+            }
+            voidPullUpActive = false;
+            obstacleEvading = false;
+            obstacleRecovering = false;
+            obstacleClearTicks = 0;
             currentTarget = null;
             acquiringTarget = null;
+            rememberedLockUuid = null;
+            rememberedLastPos = null;
             lockedTicks = 0;
             lastTargetId = -1;
+            prevTargetVelId = -1;
+            targetEvadingActive = false;
+            lastGhostInterceptPos = null;
             wasGlidingInFighter = false;
             fighterHeightDir = 0;
             passBreakTicks = 0;
             closeOrbitTicks = 0;
+            pendingSpearRejoust = false;
+            spearResetDoneForPass = false;
+            prevSelfHurtTime = 0;
+            prevSelfTotalHp = -1.0f;
+            prevSelfHealth = -1.0f;
+            hasPrevYaw = false;
+            hasPrevTickVy = false;
             totemPops.clear();
-        trackedEntityHp.clear();
-        trackedEntityHurt.clear();
-        smoothedEnemyVel.clear();
-        damagePopups.clear();
-        lastHitMarkerMs = 0L;
-        lastHitMarkerDmg = 0.0f;
-        lastSpearContactMs = 0L;
-        lastSpearContactId = -1;
-        wingtipLeftTrail.clear();
-        wingtipRightTrail.clear();
-        centerJetTrail.clear();
+            trackedEntityHp.clear();
+            trackedEntityHurt.clear();
+            smoothedEnemyVel.clear();
+            damagePopups.clear();
+            lastHitMarkerMs = 0L;
+            lastHitMarkerDmg = 0.0f;
+            lastSpearContactMs = 0L;
+            lastSpearContactId = -1;
+            wingtipLeftTrail.clear();
+            wingtipRightTrail.clear();
             return;
         }
 
         if (postReleaseDelay > 0) postReleaseDelay--;
+
+        // Sync active target-lock status to built-in AirCombatElytraFly for Stage-2 gradual pursuit acceleration (55 -> 100 m/s)
+        if (Modules.get() != null) {
+            AirCombatElytraFly acef = Modules.get().get(AirCombatElytraFly.class);
+            if (acef != null) {
+                acef.setPursuitLocked(mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive());
+            }
+        }
 
         // Dedicated hotkey (default Z) to toggle Fire-Control Radar ON/OFF — FLIGHT ONLY!
         if (mc.currentScreen == null && mc.player.isGliding() && radarToggleKey.get().isSet()) {
@@ -1715,6 +2193,56 @@ public class SpearCombatAssist extends Module {
             obstacleToggleWasDown = false;
         }
 
+        // Long-press C for 5.0 seconds while locked onto a player to send a two-way Wingman [F] invite (1-min per-target cooldown)!
+        if (mc.currentScreen == null && currentTarget instanceof PlayerEntity lockedP && lockedP.isAlive()
+            && wingmanAddKey.get().isSet() && wingmanAddKey.get().isPressed()) {
+            if (wingmanHoldTargetId != lockedP.getId()) {
+                wingmanHoldTargetId = lockedP.getId();
+                wingmanHoldSec = 0.0;
+            }
+            wingmanHoldSec += 0.05;
+            long nowWm = System.currentTimeMillis();
+            if (radarLockSound.get() && wingmanHoldSec < 5.0 && nowWm - lastWingmanBeepMs >= 500L) {
+                lastWingmanBeepMs = nowWm;
+                float pct = (float) MathHelper.clamp(wingmanHoldSec / 5.0, 0.0, 1.0);
+                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_CHIME.value(), 1.0f + 0.75f * pct, radarSoundVolume.get().floatValue() * 0.65f));
+            }
+            if (wingmanHoldSec >= 5.0) {
+                String pName = lockedP.getName().getString();
+                String lowerName = pName.toLowerCase(Locale.ROOT);
+                wingmanHoldSec = 0.0;
+                wingmanHoldTargetId = -1;
+
+                List<String> curList = new ArrayList<>(wingmanWhitelist.get());
+                boolean alreadyIn = curList.stream().anyMatch(n -> n.equalsIgnoreCase(pName));
+                long lastInviteMs = wingmanInviteCooldownMs.getOrDefault(lowerName, 0L);
+                long cdRemMs = 60000L - (nowWm - lastInviteMs);
+
+                if (alreadyIn) {
+                    pushHudNotice("✦ " + pName + " 已经是你的绿色僚机 [F]");
+                } else if (curList.size() >= MAX_WINGMEN) {
+                    pushHudNotice("⚠ 僚机白名单已满 (5/5) · 请在右Shift面板移除后再申请");
+                } else if (lastInviteMs > 0L && cdRemMs > 0L) {
+                    int remSec = (int) Math.ceil(cdRemMs / 1000.0);
+                    pushHudNotice("⚠ 申请冷却中: 还需 " + remSec + "s 才能再次向 " + pName + " 发起申请");
+                } else {
+                    wingmanInviteCooldownMs.put(lowerName, nowWm);
+                    pendingWingmanInvites.put(lowerName, nowWm);
+                    if (mc.getNetworkHandler() != null) {
+                        mc.getNetworkHandler().sendChatCommand("msg " + pName + " [空战僚机申请|FROM:" + mc.player.getName().getString() + "] 我想将你绑定为绿色僚机，私聊回复「同意」即可确认绑定(60秒内有效)，不同意请无视。");
+                    }
+                    pushHudNotice("✦ 已向 " + pName + " 发送僚机申请 · 等待对方回复「同意」(60s内有效)");
+                    if (radarLockSound.get()) {
+                        float vol = radarSoundVolume.get().floatValue();
+                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_CHIME.value(), 1.65f, vol));
+                    }
+                }
+            }
+        } else {
+            wingmanHoldSec = 0.0;
+            wingmanHoldTargetId = -1;
+        }
+
         // Dedicated hotkey (default N) to toggle 3D Air Escape Ghost Silhouettes ON/OFF — FLIGHT ONLY!
         if (mc.currentScreen == null && mc.player.isGliding() && ghostToggleKey.get().isSet()) {
             boolean ghostDown = ghostToggleKey.get().isPressed();
@@ -1788,6 +2316,45 @@ public class SpearCombatAssist extends Module {
             middleMouseWasDown = false;
         }
 
+        // Detect ANY fresh self-damage (hurtTime spike, real health drop, or absorption drop during hit) -> trigger Iron-Man Red Honeycomb Rim!
+        int curMyHurt = mc.player.hurtTime;
+        float curMyHealth = mc.player.getHealth();
+        float curMyTotalHp = curMyHealth + mc.player.getAbsorptionAmount();
+        boolean hurtSpiked = curMyHurt > prevSelfHurtTime && curMyHurt >= 4;
+        boolean realHealthDropped = prevSelfHealth >= 0.0f && curMyHealth < prevSelfHealth - 0.1f;
+        boolean absorbHitDropped = curMyHurt > 0 && prevSelfTotalHp >= 0.0f && curMyTotalHp < prevSelfTotalHp - 0.1f;
+        if (hurtSpiked || realHealthDropped || absorbHitDropped) {
+            selfHitHoneycombStartMs = System.currentTimeMillis();
+        }
+        prevSelfHurtTime = curMyHurt;
+        prevSelfHealth = curMyHealth;
+        prevSelfTotalHp = curMyTotalHp;
+
+        // Monitor Wingmen for low HP (< 8.0♥) -> trigger Wingman SOS Alert!
+        if (!wingmanWhitelist.get().isEmpty()) {
+            long nowSosMs = System.currentTimeMillis();
+            for (PlayerEntity wp : mc.world.getPlayers()) {
+                if (wp == mc.player || !wp.isAlive() || !isWingman(wp)) continue;
+                float whp = wp.getHealth() + wp.getAbsorptionAmount();
+                if (whp < 8.0f) {
+                    long lastCd = wingmanSosCooldown.getOrDefault(wp.getUuid(), 0L);
+                    if (nowSosMs - lastCd >= 6000L) {
+                        wingmanSosCooldown.put(wp.getUuid(), nowSosMs);
+                        wingmanSosName = wp.getName().getString();
+                        wingmanSosUuid = wp.getUuid();
+                        wingmanSosReason = String.format(Locale.ROOT, "%.0f♥", whp);
+                        wingmanSosTimeMs = nowSosMs;
+                        pushHudNotice("⚠ 僚机遇险: " + wingmanSosName + " (" + wingmanSosReason + ")");
+                        if (radarLockSound.get()) {
+                            float vol = radarSoundVolume.get().floatValue();
+                            mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 1.55f, vol));
+                            mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BIT.value(), 1.85f, vol * 0.85f));
+                        }
+                    }
+                }
+            }
+        }
+
         // Update smoothed 3D airspeed & vertical climb/dive rate (blocks per second) for aircraft HUD
         double vx = mc.player.getX() - mc.player.lastX;
         double vy = mc.player.getY() - mc.player.lastY;
@@ -1818,9 +2385,8 @@ public class SpearCombatAssist extends Module {
         prevPlayerYaw = curYawNow;
         hasPrevYaw = true;
 
-        // Vanilla-Visible Fighter-Jet Afterburner Exhaust (ALL unmodded players on 2b2t.xin see the roaring spark plume!)
-        // Works whenever gliding >= 18 m/s (even without Fighter Mode 0!) using safe non-explosive rockets in hotbar/offhand!
-        if (vanillaJetExhaust.get() && mc.currentScreen == null
+        // Vanilla-Visible Fighter-Jet Afterburner Exhaust (disabled automatically whenever Pursuit Firework Boost is enabled!)
+        if (vanillaJetExhaust.get() && !pursuitFireworkBoost.get() && mc.currentScreen == null
             && mc.player.isGliding() && smoothedSpeedBps >= 18.0 && !mc.player.isUsingItem() && !pendingSpearRejoust) {
             long nowMs = System.currentTimeMillis();
             if (nowMs - lastJetExhaustMs >= (long) (jetExhaustInterval.get() * 1000.0)) {
@@ -1892,31 +2458,26 @@ public class SpearCombatAssist extends Module {
         // End / Overworld Void-Floor Auto Pull-Up Protection (prevents accidental void death in dogfights!)
         updateVoidFloorPullUp();
 
-        // Dramatic Fighter-Jet 3D Twin Wingtip + Center Afterburner Trails & Particle Vortex Plume (>=12 m/s)
-        if (showSpeedLines.get() && mc.player.isGliding() && smoothedSpeedBps >= 12.0) {
-            double yawRad = Math.toRadians(mc.player.getYaw());
-            double rightX = -Math.cos(yawRad);
-            double rightZ = -Math.sin(yawRad);
-            double backX = Math.sin(yawRad);
-            double backZ = -Math.cos(yawRad);
-            double baseX = mc.player.getX() + backX * 0.55;
-            double baseY = mc.player.getY() + 0.35;
-            double baseZ = mc.player.getZ() + backZ * 0.55;
-            double wingSpan = 1.05;
-
-            Vec3d leftPt = new Vec3d(baseX - rightX * wingSpan, baseY, baseZ - rightZ * wingSpan);
-            Vec3d rightPt = new Vec3d(baseX + rightX * wingSpan, baseY, baseZ + rightZ * wingSpan);
-            Vec3d centerPt = new Vec3d(baseX + backX * 0.25, baseY - 0.05, baseZ + backZ * 0.25);
-
-            wingtipLeftTrail.addLast(leftPt);
-            wingtipRightTrail.addLast(rightPt);
-            while (wingtipLeftTrail.size() > 52) wingtipLeftTrail.removeFirst();
-            while (wingtipRightTrail.size() > 52) wingtipRightTrail.removeFirst();
-            centerJetTrail.clear();
-        } else if (!wingtipLeftTrail.isEmpty()) {
-            wingtipLeftTrail.removeFirst();
-            if (!wingtipRightTrail.isEmpty()) wingtipRightTrail.removeFirst();
-            if (!centerJetTrail.isEmpty()) centerJetTrail.clear();
+        // Clean Dual Elytra Wingtip Glide Lines (>=8 m/s while gliding, one crisp line per wingtip!)
+        if (showSpeedLines.get() && mc.player.isGliding() && smoothedSpeedBps >= 8.0) {
+            Vec3d vel3 = getRealVelocity(mc.player);
+            Vec3d fwd = (vel3.lengthSquared() > 0.01) ? vel3.normalize() : mc.player.getRotationVector().normalize();
+            Vec3d worldUp = Math.abs(fwd.y) > 0.92 ? new Vec3d(1.0, 0.0, 0.0) : new Vec3d(0.0, 1.0, 0.0);
+            Vec3d rightV = fwd.crossProduct(worldUp).normalize();
+            Vec3d basePt = new Vec3d(mc.player.getX(), mc.player.getY() + 0.34, mc.player.getZ()).subtract(fwd.multiply(0.32));
+            wingtipLeftTrail.addLast(basePt.subtract(rightV.multiply(0.62)));
+            wingtipRightTrail.addLast(basePt.add(rightV.multiply(0.62)));
+            while (wingtipLeftTrail.size() > 24) wingtipLeftTrail.removeFirst();
+            while (wingtipRightTrail.size() > 24) wingtipRightTrail.removeFirst();
+        } else {
+            if (!wingtipLeftTrail.isEmpty()) {
+                wingtipLeftTrail.removeFirst();
+                if (!wingtipLeftTrail.isEmpty()) wingtipLeftTrail.removeFirst();
+            }
+            if (!wingtipRightTrail.isEmpty()) {
+                wingtipRightTrail.removeFirst();
+                if (!wingtipRightTrail.isEmpty()) wingtipRightTrail.removeFirst();
+            }
         }
 
         // Press '0' (top row, numpad 0, or custom fighterModeKey) to quickly toggle Fighter-Jet Mode ON/OFF — FLIGHT ONLY!
@@ -1970,15 +2531,16 @@ public class SpearCombatAssist extends Module {
                     fighterHeightDir = 0;
                     releaseFighterHeightKeys();
                 } else {
-                    double targetNextY = currentTarget.getBoundingBox().getCenter().y + getRealVelocity(currentTarget).y;
+                    Box tb = currentTarget.getBoundingBox();
+                    double targetNextY = tb.minY + tb.getLengthY() * 0.38 + getRealVelocity(currentTarget).y;
                     double dyToT = targetNextY - mc.player.getEyePos().y;
                     if (fighterHeightDir == 1) {
-                        if (dyToT < 0.30) fighterHeightDir = 0;
+                        if (dyToT < 0.18) fighterHeightDir = 0;
                     } else if (fighterHeightDir == -1) {
-                        if (dyToT > -0.30) fighterHeightDir = 0;
+                        if (dyToT > -0.18) fighterHeightDir = 0;
                     } else {
-                        if (dyToT > 1.15) fighterHeightDir = 1;
-                        else if (dyToT < -1.15) fighterHeightDir = -1;
+                        if (dyToT > 0.58) fighterHeightDir = 1;
+                        else if (dyToT < -0.58) fighterHeightDir = -1;
                     }
                     if (fighterHeightDir == 1) {
                         mc.options.jumpKey.setPressed(true);
@@ -1992,11 +2554,19 @@ public class SpearCombatAssist extends Module {
                         releaseFighterHeightKeys();
                     }
                 }
+                autopilotCruiseSpeedRestored = false;
             } else {
-                // Hands-Free Forward Cruise Mode: lock heading & hold altitude!
-                mc.player.setYaw(autopilotCruiseYaw);
-                restoreBetterElytraSpeed();
-                if (physJump || physSneak) {
+                // Hands-Free Forward Cruise Mode: lock heading (yielding to Obstacle Avoidance!) & hold altitude!
+                if (!obstacleEvading && !obstacleRecovering) {
+                    mc.player.setYaw(autopilotCruiseYaw);
+                }
+                if (!autopilotCruiseSpeedRestored) {
+                    restoreBetterElytraSpeed();
+                    autopilotCruiseSpeedRestored = true;
+                }
+                if (obstacleDrivingClimb) {
+                    fighterHeightDir = 0;
+                } else if (physJump || physSneak) {
                     autopilotCruiseAlt = mc.player.getY(); // Manual Space/Shift updates cruise altitude!
                     fighterHeightDir = 0;
                     releaseFighterHeightKeys();
@@ -2054,17 +2624,18 @@ public class SpearCombatAssist extends Module {
                 fighterHeightDir = 0;
                 releaseFighterHeightKeys();
             } else if (passBreakTicks == 0 && currentTarget != null && currentTarget.isAlive()) {
-                // Air-Chase Altitude Lock with Schmitt-trigger hysteresis (prevents jumpKey ON/OFF chatter!)
+                // Air-Chase Altitude Lock aligned to lower-mid torso (0.38*H) with tight Schmitt-trigger hysteresis
                 Vec3d tVel = getRealVelocity(currentTarget);
-                double targetNextY = currentTarget.getBoundingBox().getCenter().y + tVel.y * 1.0;
+                Box tb = currentTarget.getBoundingBox();
+                double targetNextY = tb.minY + tb.getLengthY() * 0.38 + tVel.y * 1.0;
                 double dyToTarget = targetNextY - mc.player.getEyePos().y;
                 if (fighterHeightDir == 1) {
-                    if (dyToTarget < 0.25) fighterHeightDir = 0;
+                    if (dyToTarget < 0.18) fighterHeightDir = 0;
                 } else if (fighterHeightDir == -1) {
-                    if (dyToTarget > -0.25) fighterHeightDir = 0;
+                    if (dyToTarget > -0.18) fighterHeightDir = 0;
                 } else {
-                    if (dyToTarget > 1.15) fighterHeightDir = 1;
-                    else if (dyToTarget < -1.15) fighterHeightDir = -1;
+                    if (dyToTarget > 0.55) fighterHeightDir = 1;
+                    else if (dyToTarget < -0.55) fighterHeightDir = -1;
                 }
 
                 if (fighterHeightDir == 1) {
@@ -2129,18 +2700,22 @@ public class SpearCombatAssist extends Module {
                 double closingBps = (currentTarget != null && currentTarget.isAlive()) ? Math.max(8.0, getRelativeClosingSpeedBps(currentTarget)) : 20.0;
                 double ttiTicks = MathHelper.clamp((distToLock - 3.0) / (closingBps / 20.0), 0.0, 30.0);
 
-                // Case A: Just finished a pass & separated past 6.0m -> force clean reset so return pass has a 100% fresh window!
-                boolean postPassReset = passBreakTicks > 0 && !spearResetDoneForPass && distToLock >= 6.0 && used >= delay;
-                // Case B: Damage window already expired (would only deal knockback particles & 0 damage!) -> reset whenever safely > 5.0m away!
-                boolean expiredReset = used >= expireTick - 2 && distToLock > 5.0;
-                // Case C: Window will expire before TTI reaches target -> pre-refresh while still > 6.5m away so delayTicks completes before impact!
-                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > 6.5;
+                // Relentless Close-Range Combo Window Reset (NO 20m break-off needed!):
+                // 1) Window already expired -> reset immediately at ANY distance (never get stuck dealing 0-dmg knockback!)
+                boolean expiredReset = used >= expireTick - 2;
+                // 2) Enemy is currently in i-frames (hurtTime >= 6) and our window is running low -> reset during their i-frames
+                //    so delayTicks finishes right as their 0.5s i-frames expire for instant back-to-back combo damage!
+                boolean iframeSyncReset = currentTarget != null && currentTarget.isAlive()
+                    && currentTarget.hurtTime >= 6 && used >= delay + 4 && (expireTick - used) <= 18;
+                // 3) Window will expire before TTI reaches target -> pre-refresh while still > 6.0m away!
+                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > 6.0;
 
-                if (postPassReset || expiredReset || predictiveReset) {
+                if (expiredReset || iframeSyncReset || predictiveReset) {
                     mc.interactionManager.stopUsingItem(mc.player);
                     pendingSpearRejoust = true;
-                    if (postPassReset) spearResetDoneForPass = true;
-                    pushHudNotice(expiredReset ? "举矛窗口过期 · 已自动重置出伤窗" : "智能刷新举矛出伤窗口");
+                    if (expiredReset) {
+                        pushHudNotice("举矛窗口过期 · 已瞬间重置出伤窗");
+                    }
                 }
 
                 // Track server 10-tick (0.5s) piercing contact cooldown whenever grazing target with active spear
@@ -2155,7 +2730,8 @@ public class SpearCombatAssist extends Module {
 
                 // Terminal Attack Vector Alignment (3.8m..13.0m): gently converge flight yaw onto predicted intercept point
                 // to eliminate lateral slip so dot(lookVec, myVel) converts ~100% of airspeed into Spear kinetic damage!
-                if (mc.player.isGliding() && autoLockThrust.get() && passBreakTicks == 0 && !voidPullUpActive && !obstacleEvading
+                if (mc.player.isGliding() && autoLockThrust.get() && autoSteerCamera.get() && !lockPaused && !(silentLock.get() && autoAttack.get())
+                    && passBreakTicks == 0 && !voidPullUpActive && !obstacleEvading
                     && currentTarget != null && currentTarget.isAlive()
                     && distToLock >= 3.8 && distToLock <= 13.0
                     && !Input.isPressed(mc.options.leftKey) && !Input.isPressed(mc.options.rightKey)) {
@@ -2173,7 +2749,9 @@ public class SpearCombatAssist extends Module {
 
         // Update smoothed velocity cache for airborne enemies BEFORE the fire-control early return,
         // so 3D Escape Ghosts work smoothly in BOTH cruise mode and fire-control mode!
+        boolean smoothedVelUpdatedInGhostLoop = false;
         if (mc.player.isGliding() && airEscapeGhost.get()) {
+            smoothedVelUpdatedInGhostLoop = true;
             for (Entity e : mc.world.getEntities()) {
                 if (!(e instanceof LivingEntity le) || le == mc.player || !le.isAlive() || le instanceof ArmorStandEntity) continue;
                 if (mc.player.squaredDistanceTo(le) > 160.0 * 160.0) continue;
@@ -2257,7 +2835,7 @@ public class SpearCombatAssist extends Module {
                         }
                     }
                 }
-                if (found != null && getEyeToHitboxDistance(found) <= maxPersistDist - 4.0) {
+                if (found != null && isValidEntity(found, true) && getEyeToHitboxDistance(found) <= maxPersistDist - 4.0) {
                     currentTarget = found;
                     rememberedLastPos = found.getBoundingBox().getCenter();
                     acquiringTarget = null;
@@ -2410,6 +2988,11 @@ public class SpearCombatAssist extends Module {
             passBreakTicks = 0;
             lastTargetId = -1;
             hasLastLockRot = false;
+            prevTargetVelId = -1;
+            targetYawRateRad = 0.0;
+            targetZigZagFactor = 0.0;
+            targetEvadingActive = false;
+            lastGhostInterceptPos = null;
             return;
         }
 
@@ -2419,8 +3002,23 @@ public class SpearCombatAssist extends Module {
         boolean inAttackRange = dist <= attackRange.get();
         boolean inImpactZone = dist <= 8.0;
 
-        // Update locked target 3-tick velocity & smoothed acceleration history for quadratic strafe/curve prediction
-        Vec3d curTargetVelNow = getRealVelocity(currentTarget);
+        // Update locked target smoothed velocity (packet-gap immune on 2b2t!) without double-updating if ghost loop already ran
+        Vec3d curTargetVelNow;
+        if (smoothedVelUpdatedInGhostLoop && mc.player.squaredDistanceTo(currentTarget) <= 160.0 * 160.0) {
+            curTargetVelNow = smoothedEnemyVel.getOrDefault(currentTarget.getId(), Vec3d.ZERO);
+        } else {
+            Vec3d rawTargetVelNow = getRealVelocity(currentTarget);
+            Vec3d cachedSmoothedVel = smoothedEnemyVel.get(currentTarget.getId());
+            if (rawTargetVelNow.lengthSquared() > 0.002) {
+                curTargetVelNow = (cachedSmoothedVel == null) ? rawTargetVelNow : cachedSmoothedVel.lerp(rawTargetVelNow, 0.45);
+                smoothedEnemyVel.put(currentTarget.getId(), curTargetVelNow);
+            } else if (cachedSmoothedVel != null) {
+                curTargetVelNow = cachedSmoothedVel.multiply(0.82);
+                smoothedEnemyVel.put(currentTarget.getId(), curTargetVelNow);
+            } else {
+                curTargetVelNow = Vec3d.ZERO;
+            }
+        }
         // Track sudden mid-air Elytra folding on the locked target (Enemy Intent Predictor)
         boolean curGliding = currentTarget.isGliding();
         if (lockedTargetWasGliding && !curGliding && !currentTarget.isOnGround() && curTargetVelNow.y < -0.25) {
@@ -2431,6 +3029,10 @@ public class SpearCombatAssist extends Module {
             prevTargetVel = curTargetVelNow;
             prevTargetVel2 = curTargetVelNow;
             targetAccel = Vec3d.ZERO;
+            targetYawRateRad = 0.0;
+            targetZigZagFactor = 0.0;
+            targetEvadingActive = false;
+            lastGhostInterceptPos = null;
             prevTargetVelId = currentTarget.getId();
         } else {
             Vec3d a1 = curTargetVelNow.subtract(prevTargetVel);
@@ -2442,13 +3044,48 @@ public class SpearCombatAssist extends Module {
                 smoothAcc = smoothAcc.multiply(0.32 / aLen);
             }
             targetAccel = smoothAcc;
+
+            // Track horizontal turn-rate (banking curve) & A/D zig-zag evasion state
+            double hNow = Math.hypot(curTargetVelNow.x, curTargetVelNow.z);
+            double hPrev = Math.hypot(prevTargetVel.x, prevTargetVel.z);
+            if (hNow > 0.09 && hPrev > 0.09) {
+                double angNow = Math.atan2(curTargetVelNow.z, curTargetVelNow.x);
+                double angPrev = Math.atan2(prevTargetVel.z, prevTargetVel.x);
+                double dAng = angNow - angPrev;
+                while (dAng > Math.PI) dAng -= 2.0 * Math.PI;
+                while (dAng < -Math.PI) dAng += 2.0 * Math.PI;
+                dAng = MathHelper.clamp(dAng, -0.28, 0.28);
+                targetYawRateRad = targetYawRateRad * 0.55 + dAng * 0.45;
+            } else {
+                targetYawRateRad *= 0.72;
+            }
+
+            // Detect lateral dodge speed & A/D strafe-reversal (acceleration opposing lateral velocity)
+            Vec3d losH = new Vec3d(currentTarget.getX() - mc.player.getX(), 0.0, currentTarget.getZ() - mc.player.getZ());
+            double losLen = losH.length();
+            double lateralSpd = 0.0;
+            if (losLen > 0.5) {
+                Vec3d losN = losH.multiply(1.0 / losLen);
+                Vec3d vH = new Vec3d(curTargetVelNow.x, 0.0, curTargetVelNow.z);
+                Vec3d aH = new Vec3d(smoothAcc.x, 0.0, smoothAcc.z);
+                Vec3d vPerp = vH.subtract(losN.multiply(vH.dotProduct(losN)));
+                Vec3d aPerp = aH.subtract(losN.multiply(aH.dotProduct(losN)));
+                lateralSpd = vPerp.length();
+                if (vPerp.dotProduct(aPerp) < -0.004 && aPerp.length() > 0.04) {
+                    targetZigZagFactor = Math.min(1.0, targetZigZagFactor + 0.35);
+                } else {
+                    targetZigZagFactor = Math.max(0.0, targetZigZagFactor - 0.12);
+                }
+            } else {
+                targetZigZagFactor = Math.max(0.0, targetZigZagFactor - 0.15);
+            }
+            targetEvadingActive = (lateralSpd >= 0.11 || Math.abs(targetYawRateRad) >= 0.032 || targetZigZagFactor >= 0.30);
         }
 
-        // ANTI-ORBIT & POST-HIT SEPARATION EXTEND (while gliding):
-        // 1) Because 1.21.11 Spear has minRange (~2.0m) + contactCooldownTicks, attacking again without enough separation
-        //    only plays swing visuals with 0 damage! After landing a fresh hit (hurtTime spikes >= 8), cleanly extend to ~20m!
-        // 2) Exception: if the locked target JUST popped a totem (totemFinishTicks > 0), briefly delay break-off (~0.4s)
-        //    when inside [minRange, 6.0m] to secure the follow-up kill!
+        // UNIVERSAL ANTI-ORBIT 10.5m MICRO-PENDULUM (for BOTH airborne & stationary targets!):
+        // Never lets you get stuck in a 90° zero-damage circle around ANY enemy, while still avoiding the old slow 20m break-off!
+        // At 40 m/s, zipping straight out 10.5m takes only ~0.25s (5 ticks) — right inside the target's 0.5s i-frames —
+        // then snaps straight back 180° for back-to-back full-speed combo strikes!
         if (totemFinishTicks > 0) totemFinishTicks--;
         double relClose = getRelativeClosingSpeedBps(currentTarget);
         int curHurt = currentTarget.hurtTime;
@@ -2456,28 +3093,70 @@ public class SpearCombatAssist extends Module {
         lastTargetHurtTime = curHurt;
 
         if (mc.player.isGliding()) {
-            if (dist < 2.8 && relClose < 5.0) {
+            if (dist < 7.5 && relClose < 6.0 && smoothedSpeedBps >= 10.0) {
                 closeOrbitTicks++;
             } else {
                 closeOrbitTicks = 0;
             }
             if (passBreakTicks > 0) {
                 passBreakTicks--;
-                if (dist >= 20.0) {
+                if (dist >= 10.5) {
                     passBreakTicks = 0;
-                    pushHudNotice("✓ 已拉足 20m · 二次穿刺就绪");
-                    if (radarLockSound.get()) {
-                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 1.85f, radarSoundVolume.get().floatValue() * 0.7f));
+                } else if (autoSteerCamera.get() && !voidPullUpActive && !obstacleEvading && mc.currentScreen == null) {
+                    // Fly cleanly straight outward along radial line (breaks orbit instantly!)
+                    Vec3d away = mc.player.getEyePos().subtract(currentTarget.getBoundingBox().getCenter());
+                    double hAway = Math.hypot(away.x, away.z);
+                    if (hAway > 0.25) {
+                        float outYaw = (float) (Math.toDegrees(Math.atan2(away.z, away.x)) - 90.0);
+                        float curY = mc.player.getYaw();
+                        float diffY = MathHelper.wrapDegrees(outYaw - curY);
+                        mc.player.setYaw(curY + MathHelper.clamp(diffY, -35.0f, 35.0f));
                     }
                 }
-            } else if (totemFinishTicks == 0 && (justLandedHit || (dist < 6.0 && relClose < -4.0) || closeOrbitTicks >= 10)) {
-                passBreakTicks = justLandedHit ? 20 : 14; // Extend to ~20m after a hit so next pass has full speed & clears minRange!
+            } else if (justLandedHit || (dist < 6.5 && relClose < -5.0) || closeOrbitTicks >= 3) {
+                passBreakTicks = 9; // Ultra-short ~0.25-0.45s micro-extend to 10.5m for instant full-speed straight-line combo!
                 closeOrbitTicks = 0;
-                pushHudNotice(justLandedHit ? "命中！请拉距至 20m 再穿刺" : "穿插拉距 -> 准备二次俯冲");
             }
         } else {
             passBreakTicks = 0;
             closeOrbitTicks = 0;
+        }
+
+        // ElytraTarget-Style Safe Pursuit Firework Boost:
+        // Fires ONLY when actively chasing (holding W, autopilot, or actively jousting with Spear) AND moving >= 5 m/s
+        // — NEVER drains fireworks while hovering/stationary!
+        boolean activelyPursuing = Input.isPressed(mc.options.forwardKey) || autopilotActive || (isHoldingSpear() && mc.player.isUsingItem());
+        if (pursuitFireworkBoost.get() && activelyPursuing && smoothedSpeedBps >= 5.0
+            && passBreakTicks == 0 && mc.player.isGliding() && mc.currentScreen == null && !pendingSpearRejoust
+            && dist >= 5.5 && dist <= 72.0 && (!mc.player.isUsingItem() || isHoldingSpear())) {
+            boolean needsBoost = smoothedSpeedBps < pursuitFireworkMinSpeed.get()
+                || (relClose < 10.0 && dist > 10.0)
+                || (totemFinishTicks > 0 && smoothedSpeedBps < 36.0);
+            if (needsBoost) {
+                long nowFwMs = System.currentTimeMillis();
+                long cdMs = (long) (pursuitFireworkCooldown.get() * 1000.0);
+                if (nowFwMs - lastJetExhaustMs >= cdMs) {
+                    int safeSlot = findSafeHotbarRocket();
+                    if (safeSlot == -2) {
+                        mc.interactionManager.interactItem(mc.player, Hand.OFF_HAND);
+                        lastJetExhaustMs = nowFwMs;
+                        pushHudNotice("🚀 追敌烟花加力推进");
+                    } else if (safeSlot >= 0) {
+                        boolean wasUsingSpear = mc.player.isUsingItem() && isHoldingSpear();
+                        if (wasUsingSpear) {
+                            mc.interactionManager.stopUsingItem(mc.player);
+                        }
+                        InvUtils.swap(safeSlot, true);
+                        mc.interactionManager.interactItem(mc.player, Hand.MAIN_HAND);
+                        InvUtils.swapBack();
+                        lastJetExhaustMs = nowFwMs;
+                        if (wasUsingSpear) {
+                            pendingSpearRejoust = true;
+                        }
+                        pushHudNotice("🚀 追敌烟花加力推进");
+                    }
+                }
+            }
         }
 
         Vec3d aimPos = getLeadAimPos(currentTarget, dist, 1.0f);
@@ -2493,14 +3172,11 @@ public class SpearCombatAssist extends Module {
         Vec3d aimOrigin = (inImpactZone && predictedEye.distanceTo(aimPos) > 0.45) ? predictedEye : myEye;
         float[] rots = computeStableRotations(aimOrigin, aimPos, inAttackRange || inImpactZone);
 
-        // Smoothly follow confirmed locked target with camera (paused briefly during anti-orbit break-off!)
-        if (passBreakTicks == 0 && autoSteerCamera.get() && !(silentLock.get() && autoAttack.get()) && mc.currentScreen == null) {
-            boolean holdingHeight = !inImpactZone && spaceShiftHeight.get() && mc.player.isGliding()
-                && (Input.isPressed(mc.options.jumpKey) ^ Input.isPressed(mc.options.sneakKey));
+        // Inside the close impact zone (<=8m), snap dead-center on tick for zero-miss server hit registration;
+        // Outside 8m, let per-frame onRender() (144/240 FPS) steer camera smoothly so lateral/altitude pursuit NEVER stutters at 20Hz!
+        if (inImpactZone && passBreakTicks == 0 && !voidPullUpActive && !obstacleEvading && autoSteerCamera.get() && !(silentLock.get() && autoAttack.get()) && mc.currentScreen == null) {
             mc.player.setYaw(rots[0]);
-            if (!holdingHeight) {
-                mc.player.setPitch(rots[1]);
-            }
+            mc.player.setPitch(rots[1]);
         }
 
         // Only run optional WASD nudge & auto-attack if spear/key conditions pass
@@ -2580,16 +3256,19 @@ public class SpearCombatAssist extends Module {
         if (silentLock.get() && autoAttack.get()) {
             Rotations.rotate(rots[0], rots[1], 50, aimAction);
         } else if (!autoAttack.get() && antiWeaveCounterStrike.get() && inAttackRange && postReleaseDelay == 0) {
-            // ANTI-WEAVE COUNTER-STRIKE (with 1.21.11 minRange + i-frame patience!):
+            // SEAMLESS DUAL-MODE COMBO STRIKE (Right-Click Kinetic Joust + Left-Click Piercing Jab):
             // 1) Respect Spear's AttackRangeComponent minRange (~2.0m): NEVER swing inside <minRange where only visuals play with 0 dmg!
-            // 2) Respect target i-frames (hurtTime <= 2): hold strike until invulnerability ends so every hit deals full damage!
-            // 3) Never interrupt an active high-speed Right-Click kinetic joust (relClose >= 5.5 && dist >= minRange).
+            // 2) Respect target i-frames (hurtTime <= 2): fire the exact tick invulnerability ends for relentless 0.5s combos!
+            // 3) Keep Right-Click kinetic joust whenever high-speed & kinetic damage window is ready & off contactCooldown;
+            //    otherwise (low-speed turn fight OR contactCooldown gap), seamlessly fire a Left-Click Piercing Jab and re-raise spear!
             double minRng = getSpearMinRange();
             boolean outsideMinBlindspot = dist >= Math.max(0.0, minRng - 0.05);
             boolean targetVulnerable = currentTarget.hurtTime <= 2;
-            boolean kineticJoustActive = mc.player.isUsingItem() && relClose >= 5.5 && outsideMinBlindspot;
+            boolean inContactCd = (currentTarget.getId() == lastSpearContactId)
+                && (System.currentTimeMillis() - lastSpearContactMs < 460L);
+            boolean kineticJoustReady = mc.player.isUsingItem() && relClose >= 5.5 && outsideMinBlindspot && !inContactCd && isSpearKineticReady();
             boolean cdReady = mc.player.getAttackCooldownProgress(0.0f) >= minCooldown.get().floatValue();
-            if (!kineticJoustActive && outsideMinBlindspot && targetVulnerable && cdReady) {
+            if (!kineticJoustReady && outsideMinBlindspot && targetVulnerable && cdReady) {
                 boolean wasUsing = mc.player.isUsingItem();
                 if (wasUsing) {
                     mc.interactionManager.stopUsingItem(mc.player);
@@ -2629,7 +3308,7 @@ public class SpearCombatAssist extends Module {
         boolean holdingDescend = spaceShiftHeight.get() && mc.currentScreen == null && Input.isPressed(mc.options.sneakKey);
         boolean manualHeightActive = mc.player.isGliding() && (holdingRise ^ holdingDescend);
 
-        if (passBreakTicks == 0 && autoSteerCamera.get() && !lockPaused && !(silentLock.get() && autoAttack.get()) && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive() && mc.currentScreen == null) {
+        if (passBreakTicks == 0 && !voidPullUpActive && !obstacleEvading && mc.player.isGliding() && autoSteerCamera.get() && !lockPaused && !(silentLock.get() && autoAttack.get()) && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive() && mc.currentScreen == null) {
             {
                 double dist = getEyeToHitboxDistance(currentTarget);
                 boolean inImpactZone = dist <= 8.0;
@@ -2637,7 +3316,7 @@ public class SpearCombatAssist extends Module {
                 Vec3d aimPos = getLeadAimPos(currentTarget, dist, event.tickDelta);
 
                 double px = MathHelper.lerp(event.tickDelta, mc.player.lastX, mc.player.getX());
-                double py = MathHelper.lerp(event.tickDelta, mc.player.lastY, mc.player.getY()) + mc.player.getStandingEyeHeight();
+                double py = MathHelper.lerp(event.tickDelta, mc.player.lastY, mc.player.getY()) + mc.player.getEyeHeight(mc.player.getPose());
                 double pz = MathHelper.lerp(event.tickDelta, mc.player.lastZ, mc.player.getZ());
 
                 double dx = aimPos.x - px;
@@ -2762,18 +3441,26 @@ public class SpearCombatAssist extends Module {
                     // Vertical spinning ring accent
                     double hHalf = (rawBox.maxY - rawBox.minY) * 0.48;
                     event.renderer.line(c.x, c.y - hHalf, c.z, c.x, c.y + hHalf, c.z, redSpin);
+
+                    // Ghost-Guided Evasion Intercept Marker: golden 3D diamond on the exact predicted post-evasion point!
+                    if (ghostEvasionPredict.get() && targetEvadingActive && lastGhostInterceptPos != null) {
+                        Vec3d ip = lastGhostInterceptPos;
+                        Color goldLine = new Color(255, 215, 45, 240);
+                        Color goldFill = new Color(255, 185, 30, 52);
+                        Box ipBox = new Box(ip.x - 0.24, ip.y - 0.24, ip.z - 0.24, ip.x + 0.24, ip.y + 0.24, ip.z + 0.24);
+                        event.renderer.box(ipBox, goldFill, goldLine, ShapeMode.Both, 0);
+                        event.renderer.line(c.x, c.y, c.z, ip.x, ip.y, ip.z, new Color(255, 200, 40, 210));
+                    }
                 }
 
-                // Predicted velocity lead hitbox for fast-moving / gliding targets
-                if (velocityLeadBox.get()) {
-                    Vec3d vel = getRealVelocity(target);
+                // Predicted velocity lead hitbox for fast-moving / gliding targets (unified with Ghost curve!)
+                if (velocityLeadBox.get() && !(isLockedTarget && ghostEvasionPredict.get() && targetEvadingActive && lastGhostInterceptPos != null)) {
+                    Vec3d vel = smoothedEnemyVel.getOrDefault(target.getId(), getRealVelocity(target));
                     double speedSq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
                     if (speedSq > 0.008) {
                         double ticks = leadBoxTicks.get();
-                        double ox = vel.x * ticks;
-                        double oy = vel.y * ticks;
-                        double oz = vel.z * ticks;
-                        Box leadBox = rawBox.offset(ox, oy, oz);
+                        Vec3d off = ghostEvasionPredict.get() ? predictTargetOffset(target, ticks) : vel.multiply(ticks);
+                        Box leadBox = rawBox.offset(off.x, off.y, off.z);
                         SettingColor lc = leadBoxColor.get();
                         Color leadLine = new Color(lc.r, lc.g, lc.b, lc.a);
                         Color leadSide = new Color(lc.r, lc.g, lc.b, 18);
@@ -2806,6 +3493,17 @@ public class SpearCombatAssist extends Module {
             }
         }
 
+        // 1c. Permanent Green 3D Corner Box for Authorized Wingmen ([F] Whitelist)
+        for (PlayerEntity wp : mc.world.getPlayers()) {
+            if (wp == mc.player || !wp.isAlive() || !isWingman(wp)) continue;
+            if (mc.player.squaredDistanceTo(wp) > 256.0 * 256.0) continue;
+            double wx = MathHelper.lerp(event.tickDelta, wp.lastX, wp.getX());
+            double wy = MathHelper.lerp(event.tickDelta, wp.lastY, wp.getY());
+            double wz = MathHelper.lerp(event.tickDelta, wp.lastZ, wp.getZ());
+            Box wBox = wp.getBoundingBox().offset(wx - wp.getX(), wy - wp.getY(), wz - wp.getZ());
+            drawCornerBox(event, wBox, new Color(43, 255, 136, 235));
+        }
+
         // 2. Smooth 3D Attack Range Ring around player
         if (showAttackRange.get()) {
             SettingColor rc = anyEnemyInRange ? rangeInRangeColor.get() : rangeIdleColor.get();
@@ -2823,10 +3521,10 @@ public class SpearCombatAssist extends Module {
             }
         }
 
-        // 3. Clean High-Visibility Twin Wingtip Contrail Lines (no particle clutter!)
-        if (showSpeedLines.get() && wingtipLeftTrail.size() >= 2) {
-            renderWingtipTrail3D(event, wingtipLeftTrail, false);
-            renderWingtipTrail3D(event, wingtipRightTrail, false);
+        // 3. Clean Dual Elytra Wingtip Glide Lines (left & right wingtip contrails)
+        if (showSpeedLines.get()) {
+            if (wingtipLeftTrail.size() >= 2) renderWingtipTrail3D(event, wingtipLeftTrail, -1);
+            if (wingtipRightTrail.size() >= 2) renderWingtipTrail3D(event, wingtipRightTrail, 1);
         }
 
         // 4. Forward Obstacle Impact Highlight Box (red pulsing warning on impending mountain/pillar!)
@@ -3023,7 +3721,7 @@ public class SpearCombatAssist extends Module {
 
         if (closestHit == null) {
             // Forward 5-ray corridor is CLEAR!
-            if (obstacleDrivingClimb && mc.options != null && !fighterDrivingHeight) {
+            if (obstacleDrivingClimb && mc.options != null && !fighterDrivingHeight && !voidDrivingClimb) {
                 mc.options.jumpKey.setPressed(Input.isPressed(mc.options.jumpKey));
                 obstacleDrivingClimb = false;
             }
@@ -3091,9 +3789,16 @@ public class SpearCombatAssist extends Module {
                 mc.options.jumpKey.setPressed(true);
                 obstacleDrivingClimb = true;
                 mc.player.setPitch(MathHelper.clamp(curPitch - 6.0f * urgency, -45.0f, 60.0f));
+            } else if (obstacleDrivingClimb && mc.options != null && !fighterDrivingHeight && !voidDrivingClimb) {
+                mc.options.jumpKey.setPressed(Input.isPressed(mc.options.jumpKey));
+                obstacleDrivingClimb = false;
             }
             obstacleLastSetYaw = curYaw;
         } else if (bestLeft >= bestRight) {
+            if (obstacleDrivingClimb && mc.options != null && !fighterDrivingHeight && !voidDrivingClimb) {
+                mc.options.jumpKey.setPressed(Input.isPressed(mc.options.jumpKey));
+                obstacleDrivingClimb = false;
+            }
             obstacleAvoidHint = String.format(Locale.ROOT, "⚠ 前方障碍 %.0fm · 自动左绕 ◀", closestDist);
             if (!userSteeringLat) {
                 float step = 9.5f * urgency;
@@ -3102,6 +3807,10 @@ public class SpearCombatAssist extends Module {
                 obstacleLastSetYaw = nextYaw;
             }
         } else {
+            if (obstacleDrivingClimb && mc.options != null && !fighterDrivingHeight && !voidDrivingClimb) {
+                mc.options.jumpKey.setPressed(Input.isPressed(mc.options.jumpKey));
+                obstacleDrivingClimb = false;
+            }
             obstacleAvoidHint = String.format(Locale.ROOT, "⚠ 前方障碍 %.0fm · 自动右绕 ▶", closestDist);
             if (!userSteeringLat) {
                 float step = 9.5f * urgency;
@@ -3196,20 +3905,37 @@ public class SpearCombatAssist extends Module {
         return fw == null || fw.explosions().isEmpty();
     }
 
-    private void renderWingtipTrail3D(Render3DEvent event, Deque<Vec3d> trail, boolean isCenterJet) {
+    private void renderWingtipTrail3D(Render3DEvent event, Deque<Vec3d> trail, int wingSide) {
         int n = trail.size();
         if (n < 2) return;
         boolean combatOrange = isCombatOrangeActive();
+        java.util.ArrayList<Vec3d> pts = new java.util.ArrayList<>(n + 1);
+        pts.addAll(trail);
+        // Smoothly bridge the tip to the player's live tickDelta Elytra wingtip position
+        if (mc.player != null && mc.player.isGliding() && smoothedSpeedBps >= 8.0) {
+            double px = MathHelper.lerp(event.tickDelta, mc.player.lastX, mc.player.getX());
+            double py = MathHelper.lerp(event.tickDelta, mc.player.lastY, mc.player.getY()) + 0.34;
+            double pz = MathHelper.lerp(event.tickDelta, mc.player.lastZ, mc.player.getZ());
+            Vec3d vel3 = getRealVelocity(mc.player);
+            Vec3d fwd = (vel3.lengthSquared() > 0.01) ? vel3.normalize() : mc.player.getRotationVector().normalize();
+            Vec3d worldUp = Math.abs(fwd.y) > 0.92 ? new Vec3d(1.0, 0.0, 0.0) : new Vec3d(0.0, 1.0, 0.0);
+            Vec3d rightV = fwd.crossProduct(worldUp).normalize();
+            Vec3d livePt = new Vec3d(px, py, pz).subtract(fwd.multiply(0.32)).add(rightV.multiply(wingSide * 0.62));
+            if (livePt.squaredDistanceTo(pts.get(pts.size() - 1)) < 64.0) {
+                pts.add(livePt);
+            }
+        }
+        int total = pts.size();
         Vec3d prev = null;
-        int idx = 0;
-        for (Vec3d pt : trail) {
-            if (prev != null) {
-                float t = (float) idx / (float) (n - 1); // 0 = oldest tail, 1 = freshest wingtip
+        for (int idx = 0; idx < total; idx++) {
+            Vec3d pt = pts.get(idx);
+            if (prev != null && prev.squaredDistanceTo(pt) < 100.0) {
+                float t = (float) idx / (float) (total - 1); // 0 = oldest tail, 1 = freshest wingtip
                 float fade = (float) Math.pow(t, 1.35);
                 int coreAlpha = MathHelper.clamp((int) (fade * 255.0f), 24, 255);
-                int glowAlpha = MathHelper.clamp((int) (fade * 215.0f), 16, 225);
+                int glowAlpha = MathHelper.clamp((int) (fade * 205.0f), 14, 215);
 
-                // Clean, razor-sharp, high-visibility bold line trail (tightly bundled 5-line laser core)
+                // Crisp, clean single glide line per Elytra wingtip
                 Color coreCol = combatOrange
                     ? new Color(255, (int) (215 + 40 * t), (int) (130 + 115 * t), coreAlpha)
                     : new Color((int) (210 + 45 * t), 252, 255, coreAlpha);
@@ -3218,13 +3944,10 @@ public class SpearCombatAssist extends Module {
                     : new Color(40, 232, 255, glowAlpha);
 
                 event.renderer.line(prev.x, prev.y, prev.z, pt.x, pt.y, pt.z, coreCol);
-                event.renderer.line(prev.x, prev.y + 0.028, prev.z, pt.x, pt.y + 0.028, pt.z, coreCol);
-                event.renderer.line(prev.x, prev.y - 0.028, prev.z, pt.x, pt.y - 0.028, pt.z, coreCol);
-                event.renderer.line(prev.x, prev.y + 0.058, prev.z, pt.x, pt.y + 0.058, pt.z, edgeCol);
-                event.renderer.line(prev.x, prev.y - 0.058, prev.z, pt.x, pt.y - 0.058, pt.z, edgeCol);
+                event.renderer.line(prev.x, prev.y + 0.022, prev.z, pt.x, pt.y + 0.022, pt.z, edgeCol);
+                event.renderer.line(prev.x, prev.y - 0.022, prev.z, pt.x, pt.y - 0.022, pt.z, edgeCol);
             }
             prev = pt;
-            idx++;
         }
     }
 
@@ -3402,6 +4125,21 @@ public class SpearCombatAssist extends Module {
         int sw = ctx.getScaledWindowWidth();
         int sh = ctx.getScaledWindowHeight();
 
+        // Frame-rate-independent dt (seconds) for silky-smooth 144/240 FPS animations
+        long nowNanos = System.nanoTime();
+        double dtSec = (lastRender2DNanos == 0L) ? 0.016 : MathHelper.clamp((nowNanos - lastRender2DNanos) / 1_000_000_000.0, 0.001, 0.05);
+        lastRender2DNanos = nowNanos;
+        lastFrameDtSec = dtSec;
+
+        // --- A00. Pursuit-Mode Peripheral Background Dimming (smoothly fades outer scenery so locked target pops out!) ---
+        boolean inPursuitFocus = mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive();
+        float targetDim = inPursuitFocus ? 1.0f : 0.0f;
+        float dimLerp = (float) (1.0 - Math.exp(-dtSec * (inPursuitFocus ? 6.5 : 5.5)));
+        pursuitDimAlpha += (targetDim - pursuitDimAlpha) * dimLerp;
+        if (pursuitDimAlpha > 0.01f) {
+            renderPursuitFocusDim2D(ctx, sw, sh, pursuitDimAlpha);
+        }
+
         // --- A0. Supersonic 2D Cockpit Radial Airflow Lines (>=18 m/s while gliding) ---
         if (showSpeedLines.get() && mc.player.isGliding() && smoothedSpeedBps >= 18.0) {
             renderSupersonicSpeedLines2D(sw, sh);
@@ -3412,6 +4150,9 @@ public class SpearCombatAssist extends Module {
             renderGForceVignette2D(ctx, sw, sh);
         }
 
+        // --- A0c. Self-Damage Red Hexagonal Honeycomb Perimeter Impact Ring + Low-HP "战机受损" Alert ---
+        renderSelfDamageAlerts2D(ctx, sw, sh);
+
         long nowFrameMs = System.currentTimeMillis();
         long landAgeEarly = nowFrameMs - landingShutdownStartMs;
         boolean landingHoldOrCollapse = !mc.player.isGliding() && takeoffBootAnim.get() && landingShutdownStartMs > 0L && landAgeEarly >= 0L && landAgeEarly < 1120L;
@@ -3420,6 +4161,9 @@ public class SpearCombatAssist extends Module {
         if (autoLockThrust.get() && (mc.player.isGliding() || (landingHoldOrCollapse && landAgeEarly < 220L))) {
             renderFireControlRadar2D(ctx, sw, sh, event.tickDelta);
         }
+
+        // --- A2. Permanent Green Wingman ([F]) Markers & 5s C-Hold Authorization Bar ---
+        renderWingmen2D(ctx, sw, sh, event.tickDelta);
 
         // --- B. Bottom-Right Dynamic Color-Shifting Status HUD (FLIGHT ONLY + seamless touchdown hold/collapse!) ---
         if (showStatusPanel.get() && (mc.player.isGliding() || (landingHoldOrCollapse && landAgeEarly < 460L))) {
@@ -3461,6 +4205,11 @@ public class SpearCombatAssist extends Module {
         // --- B1b. Top-Right Totem of Undying Remaining Counter ---
         if (showTotemCounter.get()) {
             renderTotemCounter2D(ctx, sw, sh);
+        }
+
+        // --- B1c. Ultra-Compact Top-Right Wingman ([F]) Status Card right below Totem (max 5, tiny screen footprint!) ---
+        if (!wingmanWhitelist.get().isEmpty()) {
+            renderWingmanRosterCard2D(ctx, sw, sh);
         }
 
         // --- B2. Fighter-Jet RWR Warnings (Rear Threat, Real GPWS Break-X PULL UP, Low Fuel) ---
@@ -4042,14 +4791,40 @@ public class SpearCombatAssist extends Module {
             }
         }
 
-        // 2) Draw RED ROTATING BOX for confirmed locked target (and edge arrow if off-screen!)
+        // 2) Draw SILKY-SMOOTH RED ROTATING RETICLE for confirmed locked target (3D world-space smoothing = ZERO lateral/altitude lag!)
         if (currentTarget != null && currentTarget.isAlive()) {
-            double tx = MathHelper.lerp(tickDelta, currentTarget.lastX, currentTarget.getX());
-            double ty = MathHelper.lerp(tickDelta, currentTarget.lastY, currentTarget.getY()) + currentTarget.getHeight() * 0.5;
-            double tz = MathHelper.lerp(tickDelta, currentTarget.lastZ, currentTarget.getZ());
+            double rawTx = MathHelper.lerp(tickDelta, currentTarget.lastX, currentTarget.getX());
+            double rawTy = MathHelper.lerp(tickDelta, currentTarget.lastY, currentTarget.getY()) + currentTarget.getHeight() * 0.5;
+            double rawTz = MathHelper.lerp(tickDelta, currentTarget.lastZ, currentTarget.getZ());
             double dist = getEyeToHitboxDistance(currentTarget);
             boolean inRng = dist <= attackRange.get();
 
+            // Smooth in 3D WORLD SPACE instead of 2D screen space:
+            // eliminates 20 TPS multiplayer packet jumps AND completely removes camera-pan / lateral-strafe / altitude lag!
+            double dt = lastFrameDtSec;
+            double jump3dSq = (rawTx - smoothLock3dX) * (rawTx - smoothLock3dX)
+                + (rawTy - smoothLock3dY) * (rawTy - smoothLock3dY)
+                + (rawTz - smoothLock3dZ) * (rawTz - smoothLock3dZ);
+            if (smoothLockTargetId != currentTarget.getId() || !smoothLockHas3d || jump3dSq > 64.0) {
+                smoothLock3dX = rawTx;
+                smoothLock3dY = rawTy;
+                smoothLock3dZ = rawTz;
+                smoothLockRadius = inRng ? 14.5 : 17.5;
+                smoothLockTargetId = currentTarget.getId();
+                smoothLockHas3d = true;
+            } else {
+                double posLerp = 1.0 - Math.exp(-dt * 28.0);
+                smoothLock3dX += (rawTx - smoothLock3dX) * posLerp;
+                smoothLock3dY += (rawTy - smoothLock3dY) * posLerp;
+                smoothLock3dZ += (rawTz - smoothLock3dZ) * posLerp;
+                double targetRad = inRng ? 14.5 : 17.5;
+                double radLerp = 1.0 - Math.exp(-dt * 14.0);
+                smoothLockRadius += (targetRad - smoothLockRadius) * radLerp;
+            }
+
+            double tx = smoothLock3dX;
+            double ty = smoothLock3dY;
+            double tz = smoothLock3dZ;
             hudTarget2d.set(tx, ty, tz);
             boolean projected = NametagUtils.to2D(hudTarget2d, 1.0, false);
             int sx = (int) Math.round(hudTarget2d.x / scaleFac);
@@ -4057,16 +4832,18 @@ public class SpearCombatAssist extends Module {
             boolean onScreen = projected && sx >= 12 && sx <= sw - 12 && sy >= 12 && sy <= sh - 12;
 
             if (onScreen) {
-                // Upgraded Tactical Lock-On Icon:
+                // Upgraded Tactical Lock-On Icon (microsecond-smooth nanosecond clock):
                 // 0.32s over-scale snap-in (2.2x -> 1.0x) + dual counter-rotating diamonds + 4 inward crosshair lock ticks + center pip
+                long nowNano = System.nanoTime();
                 long nowLockMs = System.currentTimeMillis();
+                double nowSec = nowNano / 1_000_000_000.0;
                 float snapAge = MathHelper.clamp((nowLockMs - lockConfirmTimeMs) / 320.0f, 0.0f, 1.0f);
                 float snapEase = 1.0f - (1.0f - snapAge) * (1.0f - snapAge) * (1.0f - snapAge);
                 double snapScale = (lockConfirmTimeMs > 0L && snapAge < 1.0f) ? (2.20 - 1.20 * snapEase) : 1.0;
 
-                double spinOuter = (nowLockMs / 1000.0) * 2.2;
-                double spinInner = -(nowLockMs / 1000.0) * 3.1;
-                double baseR = (inRng ? 14.5 : 17.5) * snapScale * scaleFac;
+                double spinOuter = nowSec * 2.2;
+                double spinInner = -nowSec * 3.1;
+                double baseR = smoothLockRadius * snapScale * scaleFac;
                 double innerR = baseR * 0.60;
                 double tickIn = baseR * 0.34;
                 double tickOut = baseR * 1.18;
@@ -4358,10 +5135,12 @@ public class SpearCombatAssist extends Module {
 
         String obKeyName = obstacleToggleKey.get().isSet() ? obstacleToggleKey.get().toString() : "B";
         String ghKeyName = ghostToggleKey.get().isSet() ? ghostToggleKey.get().toString() : "N";
-        String hotkeyLine = String.format(Locale.ROOT, "[%s]战机 [%s]火控 [%s]巡航 [%s]避障:%s [%s]虚影:%s [%s]解锁",
+        String wmKeyName = wingmanAddKey.get().isSet() ? wingmanAddKey.get().toString() : "C";
+        String hotkeyLine = String.format(Locale.ROOT, "[%s]战机 [%s]火控 [%s]巡航 [%s]避障:%s [%s]虚影:%s [%s]僚机 [%s]解锁",
             fighterKeyName, radarKeyName, apKeyName,
             obKeyName, obstacleAvoidance.get() ? "开" : "关",
             ghKeyName, airEscapeGhost.get() ? "开" : "关",
+            wmKeyName,
             cancelKeyName);
 
         long noticeAge = now - hudNoticeTimeMs;
@@ -4433,7 +5212,7 @@ public class SpearCombatAssist extends Module {
 
         for (Entity e : mc.world.getEntities()) {
             if (!(e instanceof PlayerEntity p) || p == mc.player || !p.isAlive() || p.isSpectator() || p.isCreative()) continue;
-            if (ignoreFriends.get() && Friends.get().isFriend(p)) continue;
+            if (isWingman(p)) continue;
             double d = mc.player.distanceTo(p);
             if (d > rearDist) continue;
             double ang = getAngleFromCrosshair(p);
@@ -4550,22 +5329,16 @@ public class SpearCombatAssist extends Module {
             }
         }
 
-        // 4) Live 20m Post-Hit Separation Cue (when passBreakTicks > 0)
-        if (passBreakTicks > 0 && currentTarget != null && currentTarget.isAlive()) {
-            double d = getEyeToHitboxDistance(currentTarget);
-            double sepPct = MathHelper.clamp(d / 20.0, 0.0, 1.0);
-            String cue = String.format(Locale.ROOT, "↗ 拉距蓄势 %.1f / 20m (拉开再穿防空伤)", d);
+        // 4) Relentless Totem-Pop Combo Chase Cue (when totemFinishTicks > 0)
+        if (totemFinishTicks > 0 && currentTarget != null && currentTarget.isAlive()) {
+            String cue = "⚡ 破图腾连击 · 全程死咬!";
             int cw = mc.textRenderer.getWidth(cue);
-            int boxW = Math.max(cw + 12, 136);
+            int boxW = Math.max(cw + 12, 128);
             int bx = cx - boxW / 2;
             int by = cy + 68;
-            ctx.fill(bx, by, bx + boxW, by + 16, 0xB80A141E);
-            drawBoxOutline(ctx, bx, by, boxW, 16, 0xFF38E8FF);
-            ctx.drawText(mc.textRenderer, cue, cx - cw / 2, by + 3, 0xFF70F4FF, true);
-            int barX = bx + 5;
-            int barW = boxW - 10;
-            ctx.fill(barX, by + 12, barX + barW, by + 14, 0x881A2836);
-            ctx.fill(barX, by + 12, barX + (int) Math.round(barW * sepPct), by + 14, 0xFF38E8FF);
+            ctx.fill(bx, by, bx + boxW, by + 14, 0xB820080C);
+            drawBoxOutline(ctx, bx, by, boxW, 14, 0xFFFF4255);
+            ctx.drawText(mc.textRenderer, cue, cx - cw / 2, by + 3, 0xFFFFD84A, true);
         }
         // 5) Forward Obstacle Avoidance / Heading Recovery HUD Banner
         if (obstacleAvoidance.get() && !obstacleAvoidHint.isEmpty()) {
@@ -4815,6 +5588,332 @@ public class SpearCombatAssist extends Module {
         String read = String.format(Locale.ROOT, "%+.0f° | %s", nosePitch, bankDir);
         int rw = mc.textRenderer.getWidth(read);
         ctx.drawText(mc.textRenderer, read, midX - rw / 2, y + size + 3, combatOrange ? 0xFFFFB838 : 0xFF70F4FF, true);
+    }
+
+    /** Ultra-Compact Top-Right Wingman ([F]) Status Panel right below Totem Counter (max 5 wingmen, tiny 0.72x footprint!).
+     *  Shows each wingman's held item icon, name, and real-time health + mini HP bar without ever crowding the right edge!
+     */
+    private void renderWingmanRosterCard2D(DrawContext ctx, int sw, int sh) {
+        String myName = mc.player != null ? mc.player.getName().getString() : "";
+        List<String> list = new ArrayList<>();
+        for (String n : wingmanWhitelist.get()) {
+            if (n != null && !n.isEmpty() && !n.equalsIgnoreCase(myName)) {
+                list.add(n);
+            }
+        }
+        int count = Math.min(MAX_WINGMEN, list.size());
+        if (count <= 0) return;
+
+        float scale = 0.72f;
+        int logicalW = 119; // 119 * 0.72 = 85.7px actual width (aligns cleanly with 86px Fuel Drum & Totem Counter!)
+        int rowH = 13;
+        int headerH = 12;
+        int logicalH = headerH + count * rowH + 2;
+
+        boolean fuel = showElytraFuel.get();
+        boolean totem = showTotemCounter.get();
+        int startY = (fuel && totem) ? 78 : (fuel ? 50 : (totem ? 36 : 8));
+        int anchorX = sw - 8;
+
+        ctx.getMatrices().pushMatrix();
+        ctx.getMatrices().translate((float) anchorX, (float) startY);
+        ctx.getMatrices().scale(scale, scale);
+
+        int x = -logicalW;
+        int y = 0;
+
+        // Sleek dark emerald-glass backdrop
+        ctx.fill(x, y, x + logicalW, y + logicalH, 0xB807120C);
+        drawBoxOutline(ctx, x, y, logicalW, logicalH, 0x882BFF88);
+        ctx.fill(x, y, x + 2, y + logicalH, 0xFF2BFF88);
+
+        // Compact header
+        String hdr = String.format(Locale.ROOT, "✦ 僚机 [F] (%d/%d)", count, MAX_WINGMEN);
+        ctx.drawText(mc.textRenderer, hdr, x + 5, y + 2, 0xFF48FF9E, true);
+        ctx.fill(x + 4, y + headerH - 1, x + logicalW - 4, y + headerH, 0x442BFF88);
+
+        for (int i = 0; i < count; i++) {
+            String name = list.get(i);
+            if (name == null || name.isEmpty()) continue;
+            int ry = y + headerH + i * rowH;
+
+            PlayerEntity found = null;
+            for (PlayerEntity p : mc.world.getPlayers()) {
+                if (p != mc.player && p.getName().getString().equalsIgnoreCase(name)) {
+                    found = p;
+                    break;
+                }
+            }
+
+            String shortName = name.length() > 8 ? name.substring(0, 7) + "…" : name;
+            if (found != null && found.isAlive()) {
+                // Mini held item icon (9x9)
+                ItemStack held = found.getMainHandStack();
+                if (!held.isEmpty()) {
+                    ctx.getMatrices().pushMatrix();
+                    ctx.getMatrices().translate(x + 4.0f, ry + 1.0f);
+                    ctx.getMatrices().scale(0.56f, 0.56f);
+                    ctx.drawItem(held, 0, 0);
+                    ctx.getMatrices().popMatrix();
+                } else {
+                    ctx.drawText(mc.textRenderer, "•", x + 6, ry + 2, 0xFF48FF9E, false);
+                }
+
+                // Wingman name
+                ctx.drawText(mc.textRenderer, shortName, x + 15, ry + 2, 0xFFD8FFE8, true);
+
+                // HP number + mini 2px HP bar
+                float hp = found.getHealth() + found.getAbsorptionAmount();
+                float maxHp = Math.max(20.0f, found.getMaxHealth());
+                float hpPct = MathHelper.clamp(hp / maxHp, 0.0f, 1.0f);
+                int hpCol = hp <= 8.0f ? 0xFFFF4055 : (hp <= 14.0f ? 0xFFFFC840 : 0xFF38FF98);
+                String hpStr = String.format(Locale.ROOT, "%.0f♥", hp);
+                int hw = mc.textRenderer.getWidth(hpStr);
+                ctx.drawText(mc.textRenderer, hpStr, x + logicalW - hw - 4, ry + 2, hpCol, true);
+
+                int barX = x + 15;
+                int barW = logicalW - 19;
+                ctx.fill(barX, ry + 11, barX + barW, ry + 12, 0x6612241A);
+                ctx.fill(barX, ry + 11, barX + (int) Math.round(barW * hpPct), ry + 12, hpCol);
+            } else {
+                // Out of render distance / offline
+                ctx.drawText(mc.textRenderer, "•", x + 6, ry + 2, 0xFF6A7A8C, false);
+                ctx.drawText(mc.textRenderer, shortName, x + 15, ry + 2, 0xFF8898AA, false);
+                String far = "远距";
+                ctx.drawText(mc.textRenderer, far, x + logicalW - mc.textRenderer.getWidth(far) - 4, ry + 2, 0xFF6A7A8C, false);
+            }
+        }
+
+        ctx.getMatrices().popMatrix();
+    }
+
+    /** Permanent Emerald-Green Wingman ([F]) 2D HUD markers + 5-second C-hold Whitelist Authorization progress bar. */
+    private void renderWingmen2D(DrawContext ctx, int sw, int sh, float tickDelta) {
+        double scaleFac = mc.getWindow().getScaleFactor();
+        int cx = sw / 2;
+        int cy = sh / 2;
+
+        // 1) Permanent Green Wingman markers for all whitelisted friends
+        for (PlayerEntity wp : mc.world.getPlayers()) {
+            if (wp == mc.player || !wp.isAlive() || !isWingman(wp)) continue;
+            double dist = mc.player.distanceTo(wp);
+            if (dist > 256.0) continue;
+
+            double wx = MathHelper.lerp(tickDelta, wp.lastX, wp.getX());
+            double wy = MathHelper.lerp(tickDelta, wp.lastY, wp.getY()) + wp.getHeight() * 0.5;
+            double wz = MathHelper.lerp(tickDelta, wp.lastZ, wp.getZ());
+            projTemp2d.set(wx, wy, wz);
+            boolean proj = NametagUtils.to2D(projTemp2d, 1.0, false);
+            int sx = (int) Math.round(projTemp2d.x / scaleFac);
+            int sy = (int) Math.round(projTemp2d.y / scaleFac);
+            boolean onScr = proj && sx >= 10 && sx <= sw - 10 && sy >= 10 && sy <= sh - 10;
+
+            if (onScr) {
+                int greenCol = 0xFF2BFF88;
+                int r = 12;
+                int arm = 5;
+                ctx.fill(sx - r, sy - r, sx - r + arm, sy - r + 1, greenCol);
+                ctx.fill(sx - r, sy - r, sx - r + 1, sy - r + arm, greenCol);
+                ctx.fill(sx + r - arm, sy - r, sx + r, sy - r + 1, greenCol);
+                ctx.fill(sx + r - 1, sy - r, sx + r, sy - r + arm, greenCol);
+                ctx.fill(sx - r, sy + r - 1, sx - r + arm, sy + r, greenCol);
+                ctx.fill(sx - r, sy + r - arm, sx - r + 1, sy + r, greenCol);
+                ctx.fill(sx + r - arm, sy + r - 1, sx + r, sy + r, greenCol);
+                ctx.fill(sx + r - 1, sy + r - arm, sx + r, sy + r, greenCol);
+
+                String tag = String.format(Locale.ROOT, "✦ 僚机 [F] %s %.0fm", wp.getName().getString(), dist);
+                int tw = mc.textRenderer.getWidth(tag);
+                int tx = MathHelper.clamp(sx - tw / 2, 4, sw - tw - 4);
+                int ty = MathHelper.clamp(sy - r - 11, 8, sh - 14);
+                ctx.fill(tx - 3, ty - 1, tx + tw + 3, ty + 9, 0x99061A10);
+                ctx.drawText(mc.textRenderer, tag, tx, ty, greenCol, true);
+            } else if (mc.player.isGliding() && dist <= 160.0) {
+                Vec3d eye = mc.player.getEyePos();
+                double tYaw = Math.toDegrees(Math.atan2(wz - eye.z, wx - eye.x)) - 90.0;
+                double yawDiff = MathHelper.wrapDegrees((float) (tYaw - mc.player.getYaw()));
+                double hDist = Math.hypot(wx - eye.x, wz - eye.z);
+                double tPitch = -Math.toDegrees(Math.atan2(wy - eye.y, Math.max(hDist, 0.05)));
+                double pitchDiff = tPitch - mc.player.getPitch();
+
+                double angRad = Math.atan2(pitchDiff, yawDiff);
+                int pad = 26;
+                int ex2 = MathHelper.clamp((int) Math.round(cx + Math.cos(angRad) * (sw / 2.0 - pad)), pad, sw - pad);
+                int ey2 = MathHelper.clamp((int) Math.round(cy + Math.sin(angRad) * (sh / 2.0 - pad)), pad + 18, sh - pad);
+                String offTag = String.format(Locale.ROOT, "◆ 僚机[F] %.0fm", dist);
+                int ow = mc.textRenderer.getWidth(offTag);
+                int ox = MathHelper.clamp(ex2 - ow / 2, 6, sw - ow - 6);
+                ctx.fill(ox - 3, ey2 - 4, ox + ow + 3, ey2 + 7, 0x99061A10);
+                drawBoxOutline(ctx, ox - 3, ey2 - 4, ow + 6, 11, 0xFF2BFF88);
+                ctx.drawText(mc.textRenderer, offTag, ox, ey2 - 2, 0xFF2BFF88, true);
+            }
+        }
+
+        // 2) Live 5-second C-hold Wingman Authorization Progress Bar
+        if (wingmanHoldSec > 0.05 && currentTarget instanceof PlayerEntity lp && lp.isAlive()) {
+            float pct = (float) MathHelper.clamp(wingmanHoldSec / 5.0, 0.0, 1.0);
+            double rem = Math.max(0.0, 5.0 - wingmanHoldSec);
+            String wmKey = wingmanAddKey.get().isSet() ? wingmanAddKey.get().toString() : "C";
+            String lbl = String.format(Locale.ROOT, "✦ 长按[%s]发起僚机申请: %s  %d%% (%.1fs)",
+                wmKey, lp.getName().getString(), Math.round(pct * 100.0f), rem);
+            int lw = mc.textRenderer.getWidth(lbl);
+            int boxW = Math.max(lw + 14, 150);
+            int bx = cx - boxW / 2;
+            int by = cy + 44;
+            ctx.fill(bx, by, bx + boxW, by + 18, 0xCC061810);
+            drawBoxOutline(ctx, bx, by, boxW, 18, 0xFF2BFF88);
+            ctx.drawText(mc.textRenderer, lbl, cx - lw / 2, by + 3, 0xFF48FF9E, true);
+            int barX = bx + 6;
+            int barW = boxW - 12;
+            ctx.fill(barX, by + 13, barX + barW, by + 15, 0x88103020);
+            ctx.fill(barX, by + 13, barX + (int) Math.round(barW * pct), by + 15, 0xFF2BFF88);
+        }
+        // 3) Wingman SOS Distress Banner (top-center below compass, live direction + distance for 4.5s!)
+        if (wingmanSosTimeMs > 0L && !wingmanSosName.isEmpty()) {
+            long sosAge = System.currentTimeMillis() - wingmanSosTimeMs;
+            if (sosAge >= 0L && sosAge < 4500L) {
+                boolean sosFlash = ((System.currentTimeMillis() / 190L) % 2L) == 0L;
+                String dirPart = "";
+                if (wingmanSosUuid != null) {
+                    PlayerEntity sosP = mc.world.getPlayerByUuid(wingmanSosUuid);
+                    if (sosP != null && sosP.isAlive()) {
+                        double sd = mc.player.distanceTo(sosP);
+                        Vec3d eye = mc.player.getEyePos();
+                        Vec3d pc = sosP.getBoundingBox().getCenter();
+                        double tYaw = Math.toDegrees(Math.atan2(pc.z - eye.z, pc.x - eye.x)) - 90.0;
+                        double yawDiff = MathHelper.wrapDegrees((float) (tYaw - mc.player.getYaw()));
+                        String arrow = Math.abs(yawDiff) < 30.0 ? "▲" : (Math.abs(yawDiff) > 150.0 ? "▼" : (yawDiff < 0 ? "◀" : "▶"));
+                        dirPart = String.format(Locale.ROOT, " · %s %.0fm", arrow, sd);
+                    }
+                }
+                String sosTxt = String.format(Locale.ROOT, "⚠ 僚机 %s 遇险 (%s)%s", wingmanSosName, wingmanSosReason, dirPart);
+                int sw3 = mc.textRenderer.getWidth(sosTxt);
+                int sx3 = cx - sw3 / 2;
+                int sy3 = 44;
+                int bg = sosFlash ? 0xCC2A0A10 : 0xB8081C12;
+                int bd = sosFlash ? 0xFFFF3A4E : 0xFF2BFF88;
+                int fg = sosFlash ? 0xFFFFD84A : 0xFF60FFB0;
+                ctx.fill(sx3 - 8, sy3 - 2, sx3 + sw3 + 8, sy3 + 11, bg);
+                drawBoxOutline(ctx, sx3 - 8, sy3 - 2, sw3 + 16, 13, bd);
+                ctx.drawText(mc.textRenderer, sosTxt, sx3, sy3, fg, true);
+            }
+        }
+    }
+
+    /** Renders:
+     *  1) Blazing Crimson-Red Hexagonal Honeycomb Ring around the outer screen rim when taking damage (0.62s)
+     *  2) Low-HP "战机受损" warning banner + repeating aircraft damage alarm chime (<= 8.0♥ / 4 hearts)
+     */
+    private void renderSelfDamageAlerts2D(DrawContext ctx, int sw, int sh) {
+        long now = System.currentTimeMillis();
+
+        // 1) Self-Hit Red Hexagonal Honeycomb Perimeter Ring (normalized widescreen elliptical rim — all 4 edges vivid, center 100% clear!)
+        long hitAge = now - selfHitHoneycombStartMs;
+        if (selfHitHoneycombStartMs > 0L && hitAge >= 0L && hitAge < 750L) {
+            float fade = hitAge < 80L
+                ? (hitAge / 80.0f)
+                : MathHelper.clamp((750.0f - hitAge) / 670.0f, 0.0f, 1.0f);
+            double scaleFac = mc.getWindow().getScaleFactor();
+            double fcx = Math.max(1.0, (sw / 2.0) * scaleFac);
+            double fcy = Math.max(1.0, (sh / 2.0) * scaleFac);
+
+            // Subtle crimson perimeter flash tint behind the honeycomb rim
+            int rimTintA = MathHelper.clamp((int) (fade * 52.0f), 0, 56);
+            if (rimTintA > 3) {
+                int bandH = Math.max(14, (int) Math.round(sh * 0.11));
+                int bandW = Math.max(16, (int) Math.round(sw * 0.09));
+                int tintCol = (rimTintA << 24) | 0xA00814;
+                ctx.fill(0, 0, sw, bandH, tintCol);
+                ctx.fill(0, sh - bandH, sw, sh, tintCol);
+                ctx.fill(0, bandH, bandW, sh - bandH, tintCol);
+                ctx.fill(sw - bandW, bandH, sw, sh - bandH, tintCol);
+            }
+
+            double hexR = 22.0 * scaleFac;
+            double dxStep = hexR * 1.5;
+            double dyStep = hexR * Math.sqrt(3.0);
+            int cols = (int) Math.ceil((sw * scaleFac) / dxStep) + 2;
+            int rows = (int) Math.ceil((sh * scaleFac) / dyStep) + 2;
+
+            Renderer2D.COLOR.begin();
+            for (int c = -1; c <= cols; c++) {
+                double hx = c * dxStep;
+                double yOff = ((c & 1) != 0) ? (dyStep * 0.5) : 0.0;
+                for (int r = -1; r <= rows; r++) {
+                    double hy = r * dyStep + yOff;
+                    // Normalized elliptical distance: 0 at center, 1.0 along ALL 4 edges (top/bottom/left/right), 1.41 at corners!
+                    double nx = (hx - fcx) / fcx;
+                    double ny = (hy - fcy) / fcy;
+                    double ellipDist = Math.hypot(nx, ny);
+                    if (ellipDist < 0.64) continue; // Keep entire central 64% PvP sight 100% clear!
+
+                    double rim = MathHelper.clamp((ellipDist - 0.64) / 0.42, 0.0, 1.0);
+                    double intensity = Math.pow(rim, 1.15) * fade;
+                    int alpha = MathHelper.clamp((int) (intensity * 245.0), 18, 250);
+                    int cg = (int) (24 + 56 * (1.0 - rim));
+                    int cb = (int) (36 + 34 * (1.0 - rim));
+                    Color hexCol = new Color(255, cg, cb, alpha);
+
+                    double prevX = hx + hexR;
+                    double prevY = hy;
+                    for (int k = 1; k <= 6; k++) {
+                        double a = k * (Math.PI / 3.0);
+                        double nx2 = hx + Math.cos(a) * hexR;
+                        double ny2 = hy + Math.sin(a) * hexR;
+                        Renderer2D.COLOR.line(prevX, prevY, nx2, ny2, hexCol);
+                        // Crisp double-weight stroke on outer rim hexagons so they really pop!
+                        if (rim > 0.45) {
+                            Renderer2D.COLOR.line(prevX + 1.0, prevY + 1.0, nx2 + 1.0, ny2 + 1.0, hexCol);
+                        }
+                        prevX = nx2;
+                        prevY = ny2;
+                    }
+                }
+            }
+            Renderer2D.COLOR.render();
+        }
+
+        // 2) Low-HP "战机受损" Hull Damage Alert + Warning Chime (<= 8.0 HP = 4 hearts)
+        if (!mc.player.isCreative() && !mc.player.isSpectator() && mc.player.isAlive() && mc.player.getHealth() <= 8.0f) {
+            boolean flash = ((now / 200L) % 2L) == 0L;
+            float hp = mc.player.getHealth();
+            String dmgTxt = String.format(Locale.ROOT, "⚠ 战机受损 · 机身重创 (%.1f♥) · 请立即补充血量! ⚠", hp);
+            int dw = mc.textRenderer.getWidth(dmgTxt);
+            int dx = sw / 2 - dw / 2;
+            int dy = sh - 86;
+            int bg = flash ? 0xD43C060E : 0xB81E060A;
+            int fg = flash ? 0xFFFF384C : 0xFFFFD84A;
+            ctx.fill(dx - 8, dy - 3, dx + dw + 8, dy + 11, bg);
+            drawBoxOutline(ctx, dx - 8, dy - 3, dw + 16, 14, fg);
+            ctx.drawText(mc.textRenderer, dmgTxt, dx, dy, fg, true);
+
+            if (radarLockSound.get() && now - lastLowHpAlarmMs >= 1350L) {
+                lastLowHpAlarmMs = now;
+                float vol = radarSoundVolume.get().floatValue() * 0.72f;
+                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BIT.value(), 0.85f, vol));
+                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BIT.value(), 1.18f, vol * 0.85f));
+            }
+        }
+    }
+
+    /** Cinematic Pursuit-Mode Peripheral Background Dimming: softly darkens outer screen borders while keeping the center 100% clear! */
+    private void renderPursuitFocusDim2D(DrawContext ctx, int sw, int sh, float strength) {
+        int layers = 8;
+        int maxBandH = Math.max(24, (int) Math.round(sh * 0.24));
+        int maxBandW = Math.max(30, (int) Math.round(sw * 0.22));
+        for (int i = 0; i < layers; i++) {
+            float frac = 1.0f - (i / (float) layers);
+            int alpha = MathHelper.clamp((int) (strength * frac * frac * 112.0f), 2, 118);
+            int col = (alpha << 24) | 0x06080E;
+            int bh = Math.max(2, (int) Math.round(maxBandH * ((i + 1.0) / layers)));
+            int bw = Math.max(2, (int) Math.round(maxBandW * ((i + 1.0) / layers)));
+            int prevH = (i == 0) ? 0 : Math.max(2, (int) Math.round(maxBandH * (i / (float) layers)));
+            int prevW = (i == 0) ? 0 : Math.max(2, (int) Math.round(maxBandW * (i / (float) layers)));
+
+            ctx.fill(0, prevH, sw, bh, col);
+            ctx.fill(0, sh - bh, sw, sh - prevH, col);
+            ctx.fill(prevW, bh, bw, sh - bh, col);
+            ctx.fill(sw - bw, bh, sw - prevW, sh - bh, col);
+        }
     }
 
     /** Dynamic Outer-Edge G-Force Vignette during high-G turns / pull-ups (>=4.0G), never obstructs center PvP sight! */

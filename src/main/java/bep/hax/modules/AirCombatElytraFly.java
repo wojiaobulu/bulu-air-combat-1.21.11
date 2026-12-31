@@ -89,12 +89,48 @@ public class AirCombatElytraFly extends Module {
 
     public final Setting<Double> maxSpeed = sgAccel.add(new DoubleSetting.Builder()
         .name("max-speed")
-        .description("加速后的最高极速（2.5 = 50 m/s）。")
-        .defaultValue(2.5)
+        .description("常规滑翔默认最高极速（2.75 = 55 m/s）。")
+        .defaultValue(2.75)
         .range(0.1, 17.3)
         .sliderRange(1.0, 6.0)
         .visible(speedAcceleration::get)
         .onChanged(this::onMaxSpeedChanged)
+        .build()
+    );
+
+    public final Setting<Boolean> pursuitGradualAccel = sgAccel.add(new BoolSetting.Builder()
+        .name("pursuit-gradual-accel")
+        .description("锁定追敌（或持续平飞）时突破 55 m/s 默认上限，按低加速度缓慢爬坡冲刺至更高极速。")
+        .defaultValue(true)
+        .visible(speedAcceleration::get)
+        .build()
+    );
+
+    public final Setting<Boolean> alwaysGradualAccel = sgAccel.add(new BoolSetting.Builder()
+        .name("always-gradual-accel")
+        .description("全程平飞都允许缓慢加速突破 55 m/s（关闭则仅在锁定追踪敌人时触发）。")
+        .defaultValue(true)
+        .visible(() -> speedAcceleration.get() && pursuitGradualAccel.get())
+        .build()
+    );
+
+    public final Setting<Double> pursuitMaxSpeed = sgAccel.add(new DoubleSetting.Builder()
+        .name("pursuit-max-speed")
+        .description("二段缓慢加速的最高目标极速（5.0 = 100 m/s）。")
+        .defaultValue(5.0)
+        .range(2.5, 6.5)
+        .sliderRange(2.75, 5.5)
+        .visible(() -> speedAcceleration.get() && pursuitGradualAccel.get())
+        .build()
+    );
+
+    public final Setting<Double> pursuitAccelPerSecond = sgAccel.add(new DoubleSetting.Builder()
+        .name("pursuit-accel-per-second")
+        .description("超过 55 m/s 后的缓慢爬坡加速度（格/tick/秒，0.18 ≈ +3.6 m/s²，越低越稳）。")
+        .defaultValue(0.18)
+        .range(0.03, 1.5)
+        .sliderRange(0.05, 0.5)
+        .visible(() -> speedAcceleration.get() && pursuitGradualAccel.get())
         .build()
     );
 
@@ -132,11 +168,19 @@ public class AirCombatElytraFly extends Module {
     );
 
     private boolean hasElytra = false;
-    private int activeGlideTicks = 0;
-    private int lagbackCooldown = 0;
+    private volatile int activeGlideTicks = 0;
+    private volatile int pursuitOverdriveTicks = 0;
+    private volatile int lagbackCooldown = 0;
+    private volatile double adaptiveSoftCap = 6.5;
+    private volatile long lastLagbackMs = 0L;
+    private boolean pursuitLockedNow = false;
     private int takeoffCooldown = 0;
     private int replaceCooldown = 0;
     private boolean normalizingSpeed = false;
+
+    public void setPursuitLocked(boolean locked) {
+        this.pursuitLockedNow = locked;
+    }
 
     public AirCombatElytraFly() {
         super(Bep.CATEGORY, "air-combat-elytra-fly", "内置空战无烟鞘翅飞行：支持无烟起飞、稳定悬停/爬升/俯冲、平滑加力加速与低耐久自动换鞘翅。");
@@ -145,7 +189,9 @@ public class AirCombatElytraFly extends Module {
     @Override
     public void onActivate() {
         activeGlideTicks = 0;
+        pursuitOverdriveTicks = 0;
         lagbackCooldown = 0;
+        adaptiveSoftCap = 6.5;
         takeoffCooldown = 0;
         replaceCooldown = 0;
         // Prevent double-travel rubberband conflict if WaveXin BetterElytraFly is also enabled
@@ -162,7 +208,12 @@ public class AirCombatElytraFly extends Module {
     public void onDeactivate() {
         hasElytra = false;
         activeGlideTicks = 0;
+        pursuitOverdriveTicks = 0;
         lagbackCooldown = 0;
+        adaptiveSoftCap = 6.5;
+        pursuitLockedNow = false;
+        takeoffCooldown = 0;
+        replaceCooldown = 0;
     }
 
     @EventHandler
@@ -170,6 +221,12 @@ public class AirCombatElytraFly extends Module {
         if (mc.player == null || mc.world == null) {
             hasElytra = false;
             activeGlideTicks = 0;
+            pursuitOverdriveTicks = 0;
+            lagbackCooldown = 0;
+            adaptiveSoftCap = 6.5;
+            pursuitLockedNow = false;
+            takeoffCooldown = 0;
+            replaceCooldown = 0;
             return;
         }
 
@@ -179,12 +236,13 @@ public class AirCombatElytraFly extends Module {
         if (takeoffCooldown > 0) takeoffCooldown--;
         if (lagbackCooldown > 0) lagbackCooldown--;
 
-        // Rocketless Auto-Takeoff: hold Space while airborne (or falling > 2.2 blocks) to pop glide cleanly without accidental stair-triggers!
+        // Rocketless Auto-Takeoff: hold Space while airborne (or falling > 2.2 blocks) to pop glide cleanly without accidental stair/ladder triggers!
         if (autoTakeoff.get() && hasElytra && !mc.player.isGliding() && takeoffCooldown == 0) {
             boolean wantsTakeoff = (mc.currentScreen == null && mc.options.jumpKey.isPressed() && mc.player.getVelocity().y < 0.16)
                 || mc.player.fallDistance > 2.2f;
             boolean canDeploy = wantsTakeoff
                 && !mc.player.isOnGround()
+                && !mc.player.isClimbing()
                 && !mc.player.isTouchingWater()
                 && !mc.player.isInLava()
                 && !mc.player.hasVehicle()
@@ -199,10 +257,26 @@ public class AirCombatElytraFly extends Module {
         boolean gliding = hasElytra && mc.player.isGliding();
         if (!gliding) {
             activeGlideTicks = 0;
+            pursuitOverdriveTicks = 0;
         } else if (lagbackCooldown == 0) {
             boolean ascending = disableAccelerationWhileAscending.get() && mc.options.jumpKey.isPressed();
-            if (!ascending) {
+            boolean pressingForward = mc.options.forwardKey.isPressed();
+            if (!ascending && pressingForward) {
                 activeGlideTicks++;
+                double stage1Cap = Math.max(speed.get(), maxSpeed.get());
+                double stage1Spd = speed.get() + (activeGlideTicks / 20.0) * speedIncreasePerSecond.get();
+                boolean canOverdrive = pursuitGradualAccel.get() && (alwaysGradualAccel.get() || pursuitLockedNow);
+                if (canOverdrive && stage1Spd >= stage1Cap) {
+                    pursuitOverdriveTicks++;
+                } else if (!canOverdrive && pursuitOverdriveTicks > 0) {
+                    pursuitOverdriveTicks = Math.max(0, pursuitOverdriveTicks - 2);
+                }
+            } else if (!pressingForward && pursuitOverdriveTicks > 0) {
+                pursuitOverdriveTicks = Math.max(0, pursuitOverdriveTicks - 3);
+            }
+            // Slowly relax adaptive lagback soft-cap after 6s of clean flight
+            if (adaptiveSoftCap < pursuitMaxSpeed.get() && System.currentTimeMillis() - lastLagbackMs > 6000L) {
+                adaptiveSoftCap = Math.min(pursuitMaxSpeed.get(), adaptiveSoftCap + 0.005);
             }
         }
     }
@@ -243,7 +317,15 @@ public class AirCombatElytraFly extends Module {
     @EventHandler
     private void onPacketReceive(PacketEvent.Receive event) {
         if (resetAfterLagback.get() && event.packet instanceof PlayerPositionLookS2CPacket) {
+            double curSpd = currentFlightSpeed();
+            double stage1Cap = Math.max(speed.get(), maxSpeed.get());
+            if (curSpd > stage1Cap + 0.08) {
+                // Remember server's practical speed ceiling (~92% of lagback speed) to avoid repeated rubberbanding
+                adaptiveSoftCap = Math.max(stage1Cap, curSpd * 0.92);
+                lastLagbackMs = System.currentTimeMillis();
+            }
             activeGlideTicks = 0;
+            pursuitOverdriveTicks = 0;
             lagbackCooldown = LAGBACK_COOLDOWN_TICKS;
         }
     }
@@ -326,9 +408,14 @@ public class AirCombatElytraFly extends Module {
     private double currentFlightSpeed() {
         double base = speed.get();
         if (!speedAcceleration.get() || lagbackCooldown > 0) return base;
-        double cap = Math.max(base, maxSpeed.get());
-        double ramp = base + (activeGlideTicks / 20.0) * speedIncreasePerSecond.get();
-        return MathHelper.clamp(ramp, base, cap);
+        double stage1Cap = Math.max(base, maxSpeed.get());
+        double ramp1 = MathHelper.clamp(base + (activeGlideTicks / 20.0) * speedIncreasePerSecond.get(), base, stage1Cap);
+        if (!pursuitGradualAccel.get() || pursuitOverdriveTicks <= 0) {
+            return ramp1;
+        }
+        double stage2Target = Math.min(Math.max(stage1Cap, pursuitMaxSpeed.get()), Math.max(stage1Cap, adaptiveSoftCap));
+        double ramp2 = stage1Cap + (pursuitOverdriveTicks / 20.0) * pursuitAccelPerSecond.get();
+        return MathHelper.clamp(ramp2, stage1Cap, stage2Target);
     }
 
     private Vec3d getLookVec() {
