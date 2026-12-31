@@ -1814,13 +1814,13 @@ public class SpearCombatAssist extends Module {
      * 2nd-order kinematic strafe & curve predictor: dP = v * t + 0.5 * a * t^2.
      * Predicts banking Elytra turns AND sharp A/D strafe reversals without overshooting on lag spikes.
      */
-    /** Reads real-time server RTT latency and converts to one-way lead compensation ticks (0.0 .. 2.3 ticks). */
+    /** Reads real-time server RTT latency and converts to exact one-way S2C ping lead ticks (0.50 * RTT, 0.0 .. 4.0 ticks). */
     private double getServerPingLeadTicks() {
         if (mc.player == null || mc.getNetworkHandler() == null) return 0.0;
         var entry = mc.getNetworkHandler().getPlayerListEntry(mc.player.getUuid());
         if (entry == null) return 0.0;
-        int pingMs = MathHelper.clamp(entry.getLatency(), 0, 350);
-        return (pingMs * 0.5 / 50.0) * 0.65;
+        int pingMs = MathHelper.clamp(entry.getLatency(), 0, 400);
+        return MathHelper.clamp((pingMs * 0.5) / 50.0, 0.0, 4.0);
     }
 
     private Vec3d predictTargetOffset(LivingEntity target, double leadTicks) {
@@ -2070,11 +2070,20 @@ public class SpearCombatAssist extends Module {
 
         if (postReleaseDelay > 0) postReleaseDelay--;
 
-        // Sync active target-lock status to built-in AirCombatElytraFly for Stage-2 gradual pursuit acceleration (55 -> 100 m/s)
+        // Sync active target-lock & relative-only anti-step-over precision cap (39 m/s ONLY on static or >44 m/s head-on passes!)
         if (Modules.get() != null) {
             AirCombatElytraFly acef = Modules.get().get(AirCombatElytraFly.class);
             if (acef != null) {
-                acef.setPursuitLocked(mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive());
+                boolean lockedNow = mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive();
+                acef.setPursuitLocked(lockedNow);
+                boolean inPrecisionZone = false;
+                if (lockedNow && passBreakTicks == 0 && isHoldingSpear() && mc.player.isUsingItem() && getEyeToHitboxDistance(currentTarget) <= 12.0) {
+                    double tgtSpdBps = smoothedEnemyVel.getOrDefault(currentTarget.getId(), getRealVelocity(currentTarget)).length() * 20.0;
+                    double relBps = getRelativeClosingSpeedBps(currentTarget);
+                    // Only cap speed when target is static/slow (<8 m/s) or head-on closing (>44 m/s); keep FULL speed when tail-chasing!
+                    inPrecisionZone = (tgtSpdBps < 8.0 || relBps > 44.0);
+                }
+                acef.setImpactPrecisionSlowdown(inPrecisionZone);
             }
         }
 
@@ -2700,15 +2709,14 @@ public class SpearCombatAssist extends Module {
                 double closingBps = (currentTarget != null && currentTarget.isAlive()) ? Math.max(8.0, getRelativeClosingSpeedBps(currentTarget)) : 20.0;
                 double ttiTicks = MathHelper.clamp((distToLock - 3.0) / (closingBps / 20.0), 0.0, 30.0);
 
-                // Relentless Close-Range Combo Window Reset (NO 20m break-off needed!):
+                // Ping-Safe Close-Range Combo Window Reset (NEVER resets inside <18m while approaching so delayTicks never causes 0-dmg pokes!):
                 // 1) Window already expired -> reset immediately at ANY distance (never get stuck dealing 0-dmg knockback!)
                 boolean expiredReset = used >= expireTick - 2;
-                // 2) Enemy is currently in i-frames (hurtTime >= 6) and our window is running low -> reset during their i-frames
-                //    so delayTicks finishes right as their 0.5s i-frames expire for instant back-to-back combo damage!
+                // 2) Enemy is currently in confirmed i-frames (hurtTime >= 7) and our window is running low -> reset during i-frames!
                 boolean iframeSyncReset = currentTarget != null && currentTarget.isAlive()
-                    && currentTarget.hurtTime >= 6 && used >= delay + 4 && (expireTick - used) <= 18;
-                // 3) Window will expire before TTI reaches target -> pre-refresh while still > 6.0m away!
-                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > 6.0;
+                    && currentTarget.hurtTime >= 7 && used >= delay + 4 && (expireTick - used) <= 16;
+                // 3) Window will expire before TTI reaches target -> ONLY pre-refresh when >= 18.0m away so delayTicks + ping completes before impact!
+                boolean predictiveReset = (used + ttiTicks + getServerPingLeadTicks() >= expireTick - 2) && used > delay + 8 && distToLock >= 18.0;
 
                 if (expiredReset || iframeSyncReset || predictiveReset) {
                     mc.interactionManager.stopUsingItem(mc.player);
@@ -3113,8 +3121,10 @@ public class SpearCombatAssist extends Module {
                         mc.player.setYaw(curY + MathHelper.clamp(diffY, -35.0f, 35.0f));
                     }
                 }
-            } else if (justLandedHit || (dist < 6.5 && relClose < -5.0) || closeOrbitTicks >= 3) {
-                passBreakTicks = 9; // Ultra-short ~0.25-0.45s micro-extend to 10.5m for instant full-speed straight-line combo!
+            } else if (justLandedHit || (dist >= 4.8 && dist < 8.5 && relClose < -6.0) || closeOrbitTicks >= 4) {
+                // PING-SAFE: Only break off AFTER server confirms hit OR after clearing >= 4.8m past target!
+                // Never snap yaw away at 2.0m-4.5m while delayed server hit-tick is still evaluating our raycast!
+                passBreakTicks = 9;
                 closeOrbitTicks = 0;
             }
         } else {
@@ -3122,15 +3132,15 @@ public class SpearCombatAssist extends Module {
             closeOrbitTicks = 0;
         }
 
-        // ElytraTarget-Style Safe Pursuit Firework Boost:
-        // Fires ONLY when actively chasing (holding W, autopilot, or actively jousting with Spear) AND moving >= 5 m/s
-        // — NEVER drains fireworks while hovering/stationary!
+        // ElytraTarget-Style Safe Pursuit Firework Boost (Ping-Safe!):
+        // Hotbar firework swap interrupts isUsingItem() and restarts delayTicks (5 ticks + ping) -> ONLY allow hotbar swap
+        // when NOT jousting OR dist >= 22.0m! Offhand firework (-2) never interrupts Spear so it works down to 8.0m.
         boolean activelyPursuing = Input.isPressed(mc.options.forwardKey) || autopilotActive || (isHoldingSpear() && mc.player.isUsingItem());
         if (pursuitFireworkBoost.get() && activelyPursuing && smoothedSpeedBps >= 5.0
             && passBreakTicks == 0 && mc.player.isGliding() && mc.currentScreen == null && !pendingSpearRejoust
-            && dist >= 5.5 && dist <= 72.0 && (!mc.player.isUsingItem() || isHoldingSpear())) {
+            && dist >= 8.0 && dist <= 72.0 && (!mc.player.isUsingItem() || isHoldingSpear())) {
             boolean needsBoost = smoothedSpeedBps < pursuitFireworkMinSpeed.get()
-                || (relClose < 10.0 && dist > 10.0)
+                || (relClose < 10.0 && dist > 14.0)
                 || (totemFinishTicks > 0 && smoothedSpeedBps < 36.0);
             if (needsBoost) {
                 long nowFwMs = System.currentTimeMillis();
@@ -3141,7 +3151,7 @@ public class SpearCombatAssist extends Module {
                         mc.interactionManager.interactItem(mc.player, Hand.OFF_HAND);
                         lastJetExhaustMs = nowFwMs;
                         pushHudNotice("🚀 追敌烟花加力推进");
-                    } else if (safeSlot >= 0) {
+                    } else if (safeSlot >= 0 && (!mc.player.isUsingItem() || dist >= 22.0)) {
                         boolean wasUsingSpear = mc.player.isUsingItem() && isHoldingSpear();
                         if (wasUsingSpear) {
                             mc.interactionManager.stopUsingItem(mc.player);
