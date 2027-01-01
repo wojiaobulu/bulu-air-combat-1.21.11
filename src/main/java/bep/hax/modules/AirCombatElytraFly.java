@@ -174,18 +174,12 @@ public class AirCombatElytraFly extends Module {
     private volatile double adaptiveSoftCap = 6.5;
     private volatile long lastLagbackMs = 0L;
     private boolean pursuitLockedNow = false;
-    private boolean impactPrecisionSlowdown = false;
     private int takeoffCooldown = 0;
     private int replaceCooldown = 0;
     private boolean normalizingSpeed = false;
 
     public void setPursuitLocked(boolean locked) {
         this.pursuitLockedNow = locked;
-    }
-
-    /** Caps speed to ~37 m/s (1.85 b/t) in the final 14m Spear impact corridor so 1 tick NEVER steps over the 2.0-4.5m hit window! */
-    public void setImpactPrecisionSlowdown(boolean active) {
-        this.impactPrecisionSlowdown = active;
     }
 
     public AirCombatElytraFly() {
@@ -218,7 +212,6 @@ public class AirCombatElytraFly extends Module {
         lagbackCooldown = 0;
         adaptiveSoftCap = 6.5;
         pursuitLockedNow = false;
-        impactPrecisionSlowdown = false;
         takeoffCooldown = 0;
         replaceCooldown = 0;
     }
@@ -417,20 +410,12 @@ public class AirCombatElytraFly extends Module {
         if (!speedAcceleration.get() || lagbackCooldown > 0) return base;
         double stage1Cap = Math.max(base, maxSpeed.get());
         double ramp1 = MathHelper.clamp(base + (activeGlideTicks / 20.0) * speedIncreasePerSecond.get(), base, stage1Cap);
-        double spd;
         if (!pursuitGradualAccel.get() || pursuitOverdriveTicks <= 0) {
-            spd = ramp1;
-        } else {
-            double stage2Target = Math.min(Math.max(stage1Cap, pursuitMaxSpeed.get()), Math.max(stage1Cap, adaptiveSoftCap));
-            double ramp2 = stage1Cap + (pursuitOverdriveTicks / 20.0) * pursuitAccelPerSecond.get();
-            spd = MathHelper.clamp(ramp2, stage1Cap, stage2Target);
+            return ramp1;
         }
-        // Anti-Step-Over Terminal Precision Cap (1.95 b/t = 39 m/s, ONLY for static/head-on high-relative-speed passes):
-        // Guarantees >=1 server tick lands inside [2.0m, 4.5m] without ever hurting tail-chase closing speed!
-        if (impactPrecisionSlowdown && spd > 1.95) {
-            return 1.95;
-        }
-        return spd;
+        double stage2Target = Math.min(Math.max(stage1Cap, pursuitMaxSpeed.get()), Math.max(stage1Cap, adaptiveSoftCap));
+        double ramp2 = stage1Cap + (pursuitOverdriveTicks / 20.0) * pursuitAccelPerSecond.get();
+        return MathHelper.clamp(ramp2, stage1Cap, stage2Target);
     }
 
     private Vec3d getLookVec() {

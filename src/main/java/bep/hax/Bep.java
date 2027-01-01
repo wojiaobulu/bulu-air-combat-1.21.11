@@ -36,6 +36,7 @@ public class Bep extends MeteorAddon {
         Modules.get().add(new BepCrystal());
         Modules.get().add(new SpearCombatAssist());
         Modules.get().add(new AirCombatElytraFly());
+        Modules.get().add(new EndBaseHunter());
         Modules.get().add(new BackImageRender());
         Modules.get().add(new YawLock());
         Modules.get().add(new UnfocusedFpsLimiter());

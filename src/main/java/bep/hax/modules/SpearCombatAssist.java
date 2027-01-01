@@ -278,15 +278,15 @@ public class SpearCombatAssist extends Module {
     private final Setting<Boolean> ghostEvasionPredict = sgSpear.add(new BoolSetting.Builder()
         .name("spear-ghost-evasion-predict")
         .description("Uses the 3D Escape Ghost curve (turn-rate + A/D zig-zag damping + live TTI) to predict and attack where an evading enemy will juke.")
-        .defaultValue(true)
+        .defaultValue(false)
         .visible(autoLockThrust::get)
         .build()
     );
 
     private final Setting<Boolean> pursuitFireworkBoost = sgSpear.add(new BoolSetting.Builder()
         .name("spear-pursuit-firework-boost")
-        .description("ElytraTarget-style pursuit booster: automatically fires a safe non-explosive Firework Rocket when locked onto an enemy and speed drops (or right after a totem pop), then swaps right back to your Spear.")
-        .defaultValue(true)
+        .description("ElytraTarget-style pursuit booster: automatically fires a safe non-explosive Firework Rocket when locked onto an enemy and speed drops (OFF by default to match golden 9c56311 Spear logic).")
+        .defaultValue(false)
         .visible(autoLockThrust::get)
         .build()
     );
@@ -1223,8 +1223,8 @@ public class SpearCombatAssist extends Module {
             } else if (ent instanceof PlayerEntity popped && popped != mc.player
                 && currentTarget != null && popped.getId() == currentTarget.getId()) {
                 int count = totemPops.merge(popped.getUuid(), 1, Integer::sum);
-                // Relentless Totem-Pop Combo Window (4.0s): stay 100% glued for back-to-back totem pops!
-                totemFinishTicks = 80;
+                // Totem-pop finish window: briefly delay break-off (~0.4s) so we can land the lethal follow-up!
+                totemFinishTicks = 8;
                 // Only announce on HUD banner when our LOCKED target has popped >= 3 consecutive totems
                 if (count >= 3) {
                     lastPopPlayerName = popped.getName().getString();
@@ -1720,21 +1720,16 @@ public class SpearCombatAssist extends Module {
         return true;
     }
 
-    /** Multi-Point Hitbox Aim: evaluates 3 interior points on the predicted hitbox (biased to lower-mid torso so spear never whiffs over head!). */
+    /** Multi-Point Hitbox Aim: evaluates 3 interior points on the predicted hitbox and picks the best unobstructed point. */
     private Vec3d selectBestHitboxPoint(Vec3d eyeOrigin, Box predictedBox, Vec3d targetVel) {
         Box inner = predictedBox.contract(0.06);
         if (inner.getLengthX() <= 0.05 || inner.getLengthY() <= 0.05 || inner.getLengthZ() <= 0.05) {
             inner = predictedBox;
         }
-        double h = predictedBox.getLengthY();
-        double lowY = predictedBox.minY + h * 0.25;
-        double midLowY = predictedBox.minY + h * 0.40;
-        double highCapY = predictedBox.minY + h * 0.52;
-
-        Vec3d center = new Vec3d((inner.minX + inner.maxX) * 0.5, midLowY, (inner.minZ + inner.maxZ) * 0.5);
+        Vec3d center = inner.getCenter();
         Vec3d closest = new Vec3d(
             MathHelper.clamp(eyeOrigin.x, inner.minX, inner.maxX),
-            MathHelper.clamp(eyeOrigin.y, lowY, highCapY),
+            MathHelper.clamp(eyeOrigin.y, inner.minY, inner.maxY),
             MathHelper.clamp(eyeOrigin.z, inner.minZ, inner.maxZ)
         );
         Vec3d velLeadPt = center;
@@ -1742,7 +1737,7 @@ public class SpearCombatAssist extends Module {
             Vec3d vdir = targetVel.normalize();
             velLeadPt = new Vec3d(
                 MathHelper.clamp(center.x + vdir.x * 0.16, inner.minX, inner.maxX),
-                MathHelper.clamp(center.y + vdir.y * 0.12, lowY, highCapY),
+                MathHelper.clamp(center.y + vdir.y * 0.16, inner.minY, inner.maxY),
                 MathHelper.clamp(center.z + vdir.z * 0.16, inner.minZ, inner.maxZ)
             );
         }
@@ -1814,83 +1809,20 @@ public class SpearCombatAssist extends Module {
      * 2nd-order kinematic strafe & curve predictor: dP = v * t + 0.5 * a * t^2.
      * Predicts banking Elytra turns AND sharp A/D strafe reversals without overshooting on lag spikes.
      */
-    /** Reads real-time server RTT latency and converts to exact one-way S2C ping lead ticks (0.50 * RTT, 0.0 .. 4.0 ticks). */
+    /** Reads real-time server RTT latency and converts to one-way lead compensation ticks (0.0 .. 2.3 ticks). */
     private double getServerPingLeadTicks() {
         if (mc.player == null || mc.getNetworkHandler() == null) return 0.0;
         var entry = mc.getNetworkHandler().getPlayerListEntry(mc.player.getUuid());
         if (entry == null) return 0.0;
-        int pingMs = MathHelper.clamp(entry.getLatency(), 0, 400);
-        return MathHelper.clamp((pingMs * 0.5) / 50.0, 0.0, 4.0);
+        int pingMs = MathHelper.clamp(entry.getLatency(), 0, 350);
+        return (pingMs * 0.5 / 50.0) * 0.65;
     }
 
     private Vec3d predictTargetOffset(LivingEntity target, double leadTicks) {
         Vec3d vel = smoothedEnemyVel.getOrDefault(target.getId(), getRealVelocity(target));
         if (leadTicks <= 0.01) return Vec3d.ZERO;
-        boolean isTracked = (prevTargetVelId == target.getId());
-        Vec3d acc = isTracked ? targetAccel : Vec3d.ZERO;
+        Vec3d acc = (prevTargetVelId == target.getId()) ? targetAccel : Vec3d.ZERO;
         double t = leadTicks + getServerPingLeadTicks();
-
-        // Ghost-Guided Curved Turn + Zig-Zag Damped Evasion Predictor!
-        double horizSpd = Math.hypot(vel.x, vel.z);
-        if (ghostEvasionPredict.get() && isTracked && horizSpd >= 0.09) {
-            double omega = targetYawRateRad;
-            double ox, oz;
-            if (Math.abs(omega) >= 0.022 && targetZigZagFactor < 0.55) {
-                // Smoothly integrate curved Elytra banking / turning arc along Escape Ghost
-                int steps = MathHelper.clamp((int) Math.ceil(t * 2.0), 2, 16);
-                double dt = t / steps;
-                double cvx = vel.x, cvz = vel.z;
-                ox = 0.0;
-                oz = 0.0;
-                double curOmega = omega;
-                for (int s = 0; s < steps; s++) {
-                    double dAng = curOmega * dt;
-                    double cs = Math.cos(dAng), sn = Math.sin(dAng);
-                    double nvx = cvx * cs - cvz * sn;
-                    double nvz = cvx * sn + cvz * cs;
-                    ox += (cvx + nvx) * 0.5 * dt;
-                    oz += (cvz + nvz) * 0.5 * dt;
-                    cvx = nvx;
-                    cvz = nvz;
-                    // Gentle angular decay so long-horizon ghosts don't over-curl in circles
-                    curOmega *= Math.pow(0.92, dt);
-                }
-            } else {
-                double halfT2 = 0.5 * t * t;
-                // Dampen acceleration when A/D zig-zagging so we don't overshoot on a fake-out
-                double accScale = 1.0 - 0.70 * targetZigZagFactor;
-                ox = vel.x * t + acc.x * halfT2 * accScale;
-                oz = vel.z * t + acc.z * halfT2 * accScale;
-            }
-
-            // If enemy is rapidly A/D zig-zagging perpendicular to our line of sight, dampen lateral excursion
-            if (targetZigZagFactor > 0.20 && mc.player != null) {
-                Vec3d los = new Vec3d(target.getX() - mc.player.getX(), 0.0, target.getZ() - mc.player.getZ());
-                double losLen = los.length();
-                if (losLen > 0.5) {
-                    Vec3d losN = los.multiply(1.0 / losLen);
-                    Vec3d horizOff = new Vec3d(ox, 0.0, oz);
-                    double par = horizOff.dotProduct(losN);
-                    Vec3d parVec = losN.multiply(par);
-                    Vec3d perpVec = horizOff.subtract(parVec);
-                    double damp = 1.0 - 0.52 * targetZigZagFactor;
-                    Vec3d finalH = parVec.add(perpVec.multiply(damp));
-                    ox = finalH.x;
-                    oz = finalH.z;
-                }
-            }
-
-            double halfT2 = 0.5 * t * t;
-            double oy = vel.y * t * 0.85 + acc.y * halfT2 * 0.60;
-            Vec3d off = new Vec3d(ox, oy, oz);
-            double maxMag = Math.max(0.75, vel.length() * t * 1.40 + 0.35);
-            double mag = off.length();
-            if (mag > maxMag && mag > 1e-4) {
-                off = off.multiply(maxMag / mag);
-            }
-            return off;
-        }
-
         double halfT2 = 0.5 * t * t;
         double ox = vel.x * t + acc.x * halfT2;
         double oy = vel.y * t * 0.85 + acc.y * halfT2 * 0.65;
@@ -1909,47 +1841,28 @@ public class SpearCombatAssist extends Module {
         double ey = MathHelper.lerp(tickDelta, target.lastY, target.getY());
         double ez = MathHelper.lerp(tickDelta, target.lastZ, target.getZ());
         Box box = target.getBoundingBox().offset(ex - target.getX(), ey - target.getY(), ez - target.getZ());
-        Vec3d center = new Vec3d((box.minX + box.maxX) * 0.5, box.minY + box.getLengthY() * 0.40, (box.minZ + box.maxZ) * 0.5);
-        Vec3d vel = smoothedEnemyVel.getOrDefault(target.getId(), getRealVelocity(target));
+        Vec3d center = box.getCenter();
+        Vec3d vel = getRealVelocity(target);
         double targetSpeed = vel.length();
         double accelMag = (prevTargetVelId == target.getId()) ? targetAccel.length() : 0.0;
+        lastGhostInterceptPos = null;
 
-        // Inside 8.0m Spear impact zone: Ghost-Guided Evasive Intercept using real Time-To-Impact!
+        // Inside 8.0m Spear impact zone: 2nd-order quadratic strafe/curve prediction (v*t + 0.5*a*t^2) + Multi-Point Aim!
         if (dist <= 8.0) {
-            if (targetSpeed < 0.07 && accelMag < 0.04) {
-                lastGhostInterceptPos = null;
+            if (targetSpeed < 0.08 && accelMag < 0.04) {
                 return selectBestHitboxPoint(mc.player.getEyePos(), box, vel);
             }
-            double leadTicks;
-            if (ghostEvasionPredict.get() && targetEvadingActive) {
-                double closingBpt = Math.max(0.85, getRelativeClosingSpeedBps(target) / 20.0);
-                double rawTti = dist / closingBpt;
-                leadTicks = MathHelper.clamp(rawTti * 0.92, target.isGliding() ? 1.25 : 1.00, target.isGliding() ? 3.8 : 2.6);
-            } else {
-                leadTicks = target.isGliding() ? 1.25 : 1.05;
-            }
+            double leadTicks = target.isGliding() ? 1.25 : 1.05;
             Vec3d predOff = predictTargetOffset(target, leadTicks);
             Box predBox = box.offset(predOff.x, predOff.y, predOff.z);
-            Vec3d bestPt = selectBestHitboxPoint(mc.player.getEyePos(), predBox, vel);
-            if (ghostEvasionPredict.get() && targetEvadingActive && predOff.lengthSquared() > 0.04) {
-                lastGhostInterceptPos = bestPt;
-            } else {
-                lastGhostInterceptPos = null;
-            }
-            return bestPt;
+            return selectBestHitboxPoint(mc.player.getEyePos(), predBox, vel);
         }
 
-        // Approach / Interception (>8m): true curved Ghost-arc chord interception so our fighter cuts across their evasion!
+        // Approach / Interception (>8m): true chord interception so our fighter cuts across their turn!
         double mySpeed = Math.max(0.9, getRealVelocity(mc.player).length());
-        double tIntercept = MathHelper.clamp(dist / mySpeed, 1.0, Math.max(1.8, aimLeadTicks.get() + 2.0));
-        Vec3d predOff = predictTargetOffset(target, tIntercept * (ghostEvasionPredict.get() && targetEvadingActive ? 0.92 : 0.85));
-        Vec3d interceptPt = center.add(predOff);
-        if (ghostEvasionPredict.get() && targetEvadingActive && predOff.lengthSquared() > 0.09) {
-            lastGhostInterceptPos = interceptPt;
-        } else {
-            lastGhostInterceptPos = null;
-        }
-        return interceptPt;
+        double tIntercept = MathHelper.clamp(dist / mySpeed, 1.0, Math.max(1.6, aimLeadTicks.get() + 1.5));
+        Vec3d predOff = predictTargetOffset(target, tIntercept * 0.85);
+        return center.add(predOff);
     }
 
     /** Computes exact 1.21.11 KineticWeapon relative closing speed (m/s) along the player-to-target axis. */
@@ -2070,20 +1983,11 @@ public class SpearCombatAssist extends Module {
 
         if (postReleaseDelay > 0) postReleaseDelay--;
 
-        // Sync active target-lock & relative-only anti-step-over precision cap (39 m/s ONLY on static or >44 m/s head-on passes!)
+        // Sync active target-lock status to built-in AirCombatElytraFly
         if (Modules.get() != null) {
             AirCombatElytraFly acef = Modules.get().get(AirCombatElytraFly.class);
             if (acef != null) {
-                boolean lockedNow = mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive();
-                acef.setPursuitLocked(lockedNow);
-                boolean inPrecisionZone = false;
-                if (lockedNow && passBreakTicks == 0 && isHoldingSpear() && mc.player.isUsingItem() && getEyeToHitboxDistance(currentTarget) <= 12.0) {
-                    double tgtSpdBps = smoothedEnemyVel.getOrDefault(currentTarget.getId(), getRealVelocity(currentTarget)).length() * 20.0;
-                    double relBps = getRelativeClosingSpeedBps(currentTarget);
-                    // Only cap speed when target is static/slow (<8 m/s) or head-on closing (>44 m/s); keep FULL speed when tail-chasing!
-                    inPrecisionZone = (tgtSpdBps < 8.0 || relBps > 44.0);
-                }
-                acef.setImpactPrecisionSlowdown(inPrecisionZone);
+                acef.setPursuitLocked(mc.player.isGliding() && autoLockThrust.get() && currentTarget != null && currentTarget.isAlive());
             }
         }
 
@@ -2709,21 +2613,18 @@ public class SpearCombatAssist extends Module {
                 double closingBps = (currentTarget != null && currentTarget.isAlive()) ? Math.max(8.0, getRelativeClosingSpeedBps(currentTarget)) : 20.0;
                 double ttiTicks = MathHelper.clamp((distToLock - 3.0) / (closingBps / 20.0), 0.0, 30.0);
 
-                // Ping-Safe Close-Range Combo Window Reset (NEVER resets inside <18m while approaching so delayTicks never causes 0-dmg pokes!):
-                // 1) Window already expired -> reset immediately at ANY distance (never get stuck dealing 0-dmg knockback!)
-                boolean expiredReset = used >= expireTick - 2;
-                // 2) Enemy is currently in confirmed i-frames (hurtTime >= 7) and our window is running low -> reset during i-frames!
-                boolean iframeSyncReset = currentTarget != null && currentTarget.isAlive()
-                    && currentTarget.hurtTime >= 7 && used >= delay + 4 && (expireTick - used) <= 16;
-                // 3) Window will expire before TTI reaches target -> ONLY pre-refresh when >= 18.0m away so delayTicks + ping completes before impact!
-                boolean predictiveReset = (used + ttiTicks + getServerPingLeadTicks() >= expireTick - 2) && used > delay + 8 && distToLock >= 18.0;
+                // Case A: Just finished a pass & separated past 6.0m -> force clean reset so return pass has a 100% fresh window!
+                boolean postPassReset = passBreakTicks > 0 && !spearResetDoneForPass && distToLock >= 6.0 && used >= delay;
+                // Case B: Damage window already expired (would only deal knockback particles & 0 damage!) -> reset whenever safely > 5.0m away!
+                boolean expiredReset = used >= expireTick - 2 && distToLock > 5.0;
+                // Case C: Window will expire before TTI reaches target -> pre-refresh while still > 6.5m away so delayTicks completes before impact!
+                boolean predictiveReset = (used + ttiTicks >= expireTick - 2) && used > delay + 8 && distToLock > 6.5;
 
-                if (expiredReset || iframeSyncReset || predictiveReset) {
+                if (postPassReset || expiredReset || predictiveReset) {
                     mc.interactionManager.stopUsingItem(mc.player);
                     pendingSpearRejoust = true;
-                    if (expiredReset) {
-                        pushHudNotice("举矛窗口过期 · 已瞬间重置出伤窗");
-                    }
+                    if (postPassReset) spearResetDoneForPass = true;
+                    pushHudNotice(expiredReset ? "举矛窗口过期 · 已自动重置出伤窗" : "智能刷新举矛出伤窗口");
                 }
 
                 // Track server 10-tick (0.5s) piercing contact cooldown whenever grazing target with active spear
@@ -3090,10 +2991,11 @@ public class SpearCombatAssist extends Module {
             targetEvadingActive = (lateralSpd >= 0.11 || Math.abs(targetYawRateRad) >= 0.032 || targetZigZagFactor >= 0.30);
         }
 
-        // UNIVERSAL ANTI-ORBIT 10.5m MICRO-PENDULUM (for BOTH airborne & stationary targets!):
-        // Never lets you get stuck in a 90° zero-damage circle around ANY enemy, while still avoiding the old slow 20m break-off!
-        // At 40 m/s, zipping straight out 10.5m takes only ~0.25s (5 ticks) — right inside the target's 0.5s i-frames —
-        // then snaps straight back 180° for back-to-back full-speed combo strikes!
+        // ANTI-ORBIT & POST-HIT SEPARATION EXTEND (golden 9c56311 logic):
+        // 1) Because 1.21.11 Spear has minRange (~2.0m) + contactCooldownTicks, attacking again without enough separation
+        //    only plays swing visuals with 0 damage! After landing a fresh hit (hurtTime spikes >= 8), cleanly extend to ~20m!
+        // 2) Exception: if the locked target JUST popped a totem (totemFinishTicks > 0), briefly delay break-off (~0.4s)
+        //    when inside [minRange, 6.0m] to secure the follow-up kill!
         if (totemFinishTicks > 0) totemFinishTicks--;
         double relClose = getRelativeClosingSpeedBps(currentTarget);
         int curHurt = currentTarget.hurtTime;
@@ -3101,31 +3003,24 @@ public class SpearCombatAssist extends Module {
         lastTargetHurtTime = curHurt;
 
         if (mc.player.isGliding()) {
-            if (dist < 7.5 && relClose < 6.0 && smoothedSpeedBps >= 10.0) {
+            if (dist < 2.8 && relClose < 5.0) {
                 closeOrbitTicks++;
             } else {
                 closeOrbitTicks = 0;
             }
             if (passBreakTicks > 0) {
                 passBreakTicks--;
-                if (dist >= 10.5) {
+                if (dist >= 20.0) {
                     passBreakTicks = 0;
-                } else if (autoSteerCamera.get() && !voidPullUpActive && !obstacleEvading && mc.currentScreen == null) {
-                    // Fly cleanly straight outward along radial line (breaks orbit instantly!)
-                    Vec3d away = mc.player.getEyePos().subtract(currentTarget.getBoundingBox().getCenter());
-                    double hAway = Math.hypot(away.x, away.z);
-                    if (hAway > 0.25) {
-                        float outYaw = (float) (Math.toDegrees(Math.atan2(away.z, away.x)) - 90.0);
-                        float curY = mc.player.getYaw();
-                        float diffY = MathHelper.wrapDegrees(outYaw - curY);
-                        mc.player.setYaw(curY + MathHelper.clamp(diffY, -35.0f, 35.0f));
+                    pushHudNotice("✓ 已拉足 20m · 二次穿刺就绪");
+                    if (radarLockSound.get()) {
+                        mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 1.85f, radarSoundVolume.get().floatValue() * 0.7f));
                     }
                 }
-            } else if (justLandedHit || (dist >= 4.8 && dist < 8.5 && relClose < -6.0) || closeOrbitTicks >= 4) {
-                // PING-SAFE: Only break off AFTER server confirms hit OR after clearing >= 4.8m past target!
-                // Never snap yaw away at 2.0m-4.5m while delayed server hit-tick is still evaluating our raycast!
-                passBreakTicks = 9;
+            } else if (totemFinishTicks == 0 && (justLandedHit || (dist < 6.0 && relClose < -4.0) || closeOrbitTicks >= 10)) {
+                passBreakTicks = justLandedHit ? 20 : 14; // Extend to ~20m after a hit so next pass has full speed & clears minRange!
                 closeOrbitTicks = 0;
+                pushHudNotice(justLandedHit ? "命中！请拉距至 20m 再穿刺" : "穿插拉距 -> 准备二次俯冲");
             }
         } else {
             passBreakTicks = 0;
@@ -3266,19 +3161,16 @@ public class SpearCombatAssist extends Module {
         if (silentLock.get() && autoAttack.get()) {
             Rotations.rotate(rots[0], rots[1], 50, aimAction);
         } else if (!autoAttack.get() && antiWeaveCounterStrike.get() && inAttackRange && postReleaseDelay == 0) {
-            // SEAMLESS DUAL-MODE COMBO STRIKE (Right-Click Kinetic Joust + Left-Click Piercing Jab):
+            // ANTI-WEAVE COUNTER-STRIKE (golden 9c56311 logic):
             // 1) Respect Spear's AttackRangeComponent minRange (~2.0m): NEVER swing inside <minRange where only visuals play with 0 dmg!
-            // 2) Respect target i-frames (hurtTime <= 2): fire the exact tick invulnerability ends for relentless 0.5s combos!
-            // 3) Keep Right-Click kinetic joust whenever high-speed & kinetic damage window is ready & off contactCooldown;
-            //    otherwise (low-speed turn fight OR contactCooldown gap), seamlessly fire a Left-Click Piercing Jab and re-raise spear!
+            // 2) Respect target i-frames (hurtTime <= 2): hold strike until invulnerability ends so every hit deals full damage!
+            // 3) Never interrupt an active high-speed Right-Click kinetic joust (relClose >= 5.5 && dist >= minRange).
             double minRng = getSpearMinRange();
             boolean outsideMinBlindspot = dist >= Math.max(0.0, minRng - 0.05);
             boolean targetVulnerable = currentTarget.hurtTime <= 2;
-            boolean inContactCd = (currentTarget.getId() == lastSpearContactId)
-                && (System.currentTimeMillis() - lastSpearContactMs < 460L);
-            boolean kineticJoustReady = mc.player.isUsingItem() && relClose >= 5.5 && outsideMinBlindspot && !inContactCd && isSpearKineticReady();
+            boolean kineticJoustActive = mc.player.isUsingItem() && relClose >= 5.5 && outsideMinBlindspot;
             boolean cdReady = mc.player.getAttackCooldownProgress(0.0f) >= minCooldown.get().floatValue();
-            if (!kineticJoustReady && outsideMinBlindspot && targetVulnerable && cdReady) {
+            if (!kineticJoustActive && outsideMinBlindspot && targetVulnerable && cdReady) {
                 boolean wasUsing = mc.player.isUsingItem();
                 if (wasUsing) {
                     mc.interactionManager.stopUsingItem(mc.player);
@@ -5339,16 +5231,22 @@ public class SpearCombatAssist extends Module {
             }
         }
 
-        // 4) Relentless Totem-Pop Combo Chase Cue (when totemFinishTicks > 0)
-        if (totemFinishTicks > 0 && currentTarget != null && currentTarget.isAlive()) {
-            String cue = "⚡ 破图腾连击 · 全程死咬!";
+        // 4) Live 20m Post-Hit Separation Cue (golden 9c56311)
+        if (passBreakTicks > 0 && currentTarget != null && currentTarget.isAlive()) {
+            double d = getEyeToHitboxDistance(currentTarget);
+            double sepPct = MathHelper.clamp(d / 20.0, 0.0, 1.0);
+            String cue = String.format(Locale.ROOT, "↗ 拉距蓄势 %.1f / 20m (拉开再穿防空伤)", d);
             int cw = mc.textRenderer.getWidth(cue);
-            int boxW = Math.max(cw + 12, 128);
+            int boxW = Math.max(cw + 12, 136);
             int bx = cx - boxW / 2;
             int by = cy + 68;
-            ctx.fill(bx, by, bx + boxW, by + 14, 0xB820080C);
-            drawBoxOutline(ctx, bx, by, boxW, 14, 0xFFFF4255);
-            ctx.drawText(mc.textRenderer, cue, cx - cw / 2, by + 3, 0xFFFFD84A, true);
+            ctx.fill(bx, by, bx + boxW, by + 16, 0xB80A141E);
+            drawBoxOutline(ctx, bx, by, boxW, 16, 0xFF38E8FF);
+            ctx.drawText(mc.textRenderer, cue, cx - cw / 2, by + 3, 0xFF70F4FF, true);
+            int barX = bx + 5;
+            int barW = boxW - 10;
+            ctx.fill(barX, by + 12, barX + barW, by + 14, 0x881A2836);
+            ctx.fill(barX, by + 12, barX + (int) Math.round(barW * sepPct), by + 14, 0xFF38E8FF);
         }
         // 5) Forward Obstacle Avoidance / Heading Recovery HUD Banner
         if (obstacleAvoidance.get() && !obstacleAvoidHint.isEmpty()) {
